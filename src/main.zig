@@ -132,6 +132,8 @@ pub fn main(init: std.process.Init) !void {
     host = .{ .ui_app = ui_app, .app = app, .view = .{ .app = app, .open_main = openMain, .quit = quit, .full_screen = fullScreen } };
     app.queue.wake = wake;
     app.redraw = redraw;
+    app.live = true;
+    app.refreshModels();
     defer {
         // The turn in flight ends before the windows it draws into go.
         app.stop();

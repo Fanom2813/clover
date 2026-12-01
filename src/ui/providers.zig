@@ -9,10 +9,13 @@ const widgets = @import("widgets.zig");
 const registry = @import("../core/registry.zig");
 const catalog = @import("../catalog/catalog.zig");
 const util = @import("../core/util.zig");
+const quotas = @import("quota.zig");
+const cli = @import("../cli/cli.zig");
 const App = @import("../app.zig").App;
 const Forms = @import("forms.zig").Forms;
 
 const row_height = 44;
+const model_row = 40;
 const filters = [_][]const u8{ "All", "Mine", "Free", "No key", "Local" };
 
 pub fn view(c: *ui.Context, app: *App, f: *Forms) void {
@@ -78,7 +81,7 @@ fn list(c: *ui.Context, app: *App, f: *Forms) void {
             const col = ui.div(c).column().grow().minW(0).gap(2);
             defer col.end();
             ui.text(c, p.name, .{ .size = 13, .truncate = .ellipsis });
-            ui.text(c, c.print("{s}{s}", .{ catalog.tierName(p.tier), if (p.keyless) " · no key" else "" }), .{ .size = 11, .color = th.muted, .truncate = .ellipsis });
+            ui.text(c, about(c, app, p), .{ .size = 11, .color = th.muted, .truncate = .ellipsis });
         }
         // Only added providers ask the credential store.
         if (app.cfg.setting(p.id) != null) {
@@ -87,6 +90,17 @@ fn list(c: *ui.Context, app: *App, f: *Forms) void {
         }
         if (row.clicked()) f.select(p.id);
     }
+}
+
+/// One line under a provider's name.
+fn about(c: *ui.Context, app: *App, p: registry.Provider) []const u8 {
+    if (p.cli != .none) return if (app.program(p).len > 0) "Installed" else "Not installed";
+    var stated = quotas.summary(c, p.quota);
+    for (p.models) |m| {
+        if (stated.len == 0 and m.free) stated = quotas.summary(c, m.quota);
+    }
+    if (stated.len > 0) return c.print("{s}{s}", .{ stated, if (p.keyless) " · no key" else "" });
+    return c.print("{s}{s}", .{ catalog.tierName(p.tier), if (p.keyless) " · no key" else "" });
 }
 
 fn overview(c: *ui.Context, app: *App, f: *Forms) void {
@@ -120,7 +134,10 @@ fn addCustom(app: *App, f: *Forms) void {
     var v = app.cfg.value;
     v.custom = list_.items;
     app.cfg.commit(v) catch |e| return app.failed("Could not save", e);
-    if (f.custom_keyless) app.enableProvider(id, true);
+    if (f.custom_keyless) {
+        app.enableProvider(id, true);
+        if (registry.find(app.cfg.value, id)) |p| app.tasks.discover(app, p);
+    }
     f.select(id);
     f.custom_name.clear();
     f.custom_url.clear();
@@ -156,12 +173,14 @@ fn detail(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     {
         const tags = ui.div(c).row().gap(6).itemsCenter();
         defer tags.end();
-        widgets.tag(c, catalog.tierName(p.tier), if (p.tier == .permanent or p.tier == .local) th.success else x.warning);
-        if (p.keyless) widgets.tag(c, "No key needed", th.accent);
+        widgets.tag(c, if (p.cli != .none) "Installed agent" else catalog.tierName(p.tier), if (p.tier == .permanent or p.tier == .local) th.success else x.warning);
+        if (p.keyless and p.cli == .none) widgets.tag(c, "No key needed", th.accent);
         if (p.card) widgets.tag(c, "Card required", th.danger);
     }
-    ui.text(c, p.base_url, .{ .size = 12, .family = theme.mono, .color = th.muted, .wrap = true });
+    const where = if (p.cli != .none) app.program(p) else p.base_url;
+    if (where.len > 0) ui.text(c, where, .{ .size = 12, .family = theme.mono, .color = th.muted, .wrap = true });
     if (p.limits.len > 0) ui.text(c, p.limits, .{ .size = 13, .wrap = true, .line_height = 20 });
+    if (p.quota.any()) ui.text(c, c.print("Free tier: {s}{s}", .{ quotas.summary(c, p.quota), if (p.quota.shared) " (all models together)" else "" }), .{ .size = 12, .family = theme.mono, .wrap = true });
     if (p.verified.len > 0) ui.text(c, c.print("Listed by {d} source{s}, last checked by them {s}. Not verified by Clover; see data/providers.json.", .{ p.sources, if (p.sources == 1) "" else "s", p.verified }), .{ .size = 11.5, .color = x.faint, .wrap = true });
 
     connection(c, app, f, p);
@@ -182,12 +201,16 @@ fn connection(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     ui.key(c, "connection");
     const card = widgets.card(c);
     defer card.end();
+    if (p.cli != .none) return agentConnection(c, app, p);
     if (p.keyless) {
         const on = added != null and added.?.enabled;
         ui.text(c, if (on) "Connected without a key. Your prompts are sent to this service." else "Needs no key. Connecting lets rotation send your prompts to this service.", .{ .size = 13, .wrap = true });
         const row = ui.div(c).row().wFull().justifyEnd();
         defer row.end();
-        if (widgets.button(c, if (on) "Disconnect" else "Connect", if (on) .secondary else .primary)) app.enableProvider(p.id, !on);
+        if (widgets.button(c, if (on) "Disconnect" else "Connect", if (on) .secondary else .primary)) {
+            app.enableProvider(p.id, !on);
+            if (!on) app.tasks.discover(app, p);
+        }
         return;
     }
     const has = app.hasKey(p.id);
@@ -218,6 +241,25 @@ fn connection(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     }
     const status = app.tasks.status.getPtr(.sign_in);
     if (std.mem.eql(u8, p.id, "openrouter")) if (status.about("openrouter")) |t| ui.text(c, t, .{ .size = 12, .color = if (status.ok) th.muted else th.danger, .wrap = true });
+}
+
+fn agentConnection(c: *ui.Context, app: *App, p: registry.Provider) void {
+    const added = app.cfg.setting(p.id);
+    const on = added != null and added.?.enabled;
+    const there = app.program(p).len > 0;
+    const text = if (!there)
+        c.print("`{s}` was not found on this computer. Install it, sign in with it once in a terminal, then look again.", .{cli.executable(p.cli)})
+    else
+        c.print("{s}Clover runs one {s} for all chats and closes it after 2 idle minutes. It gets only the MCP servers and skills set up in Clover, not your own. Its sessions appear in its own history. It works in the project folder under the same permission mode, and its own sign-in and limits apply.", .{ if (on) "Connected. " else "", cli.name(p.cli) });
+    ui.text(c, text, .{ .size = 13, .wrap = true });
+    const row = ui.div(c).row().wFull().gap(8).justifyEnd();
+    defer row.end();
+    if (!there) {
+        if (widgets.button(c, "Look again", .secondary)) app.findAgents();
+    } else if (widgets.button(c, if (on) "Disconnect" else "Connect", if (on) .secondary else .primary)) {
+        app.enableProvider(p.id, !on);
+        if (!on) app.tasks.discover(app, p);
+    }
 }
 
 fn rotation(c: *ui.Context, app: *App, p: registry.Provider) void {
@@ -254,7 +296,7 @@ fn models(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     const x = theme.extraOf(c);
     const all = app.modelsOf(p);
     const listed = app.models_listed;
-    widgets.section(c, c.print("MODELS · {d} {s}", .{ all.len, if (listed) "listed by the provider" else "named by the sources" }));
+    widgets.section(c, c.print("MODELS · {d} {s}", .{ all.len, if (p.cli != .none) "offered by the agent" else if (listed) "listed by the provider" else "named by the sources; press Discover" }));
     ui.key(c, "models");
     const card = widgets.card(c);
     defer card.end();
@@ -267,27 +309,32 @@ fn models(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     }
     const status = app.tasks.status.getPtr(.discover);
     if (status.about(p.id)) |t| ui.text(c, t, .{ .size = 12, .color = if (status.ok) th.muted else th.danger, .wrap = true });
-    ui.text(c, if (chosen.len == 0) "Rotation picks free models automatically. Choose one to always use it here." else "Rotation uses the chosen model here. Choose it again to go back to automatic.", .{ .size = 12, .color = th.muted, .wrap = true });
-    var matching: std.ArrayList([]const u8) = .empty;
-    for (all) |m| if (widgets.contains(m, f.model_search.text())) matching.append(c.alloc(), m) catch break;
+    ui.text(c, if (chosen.len == 0 and p.cli != .none) "Rotation uses the agent's own default. Choose a model to always use it." else if (chosen.len == 0) "Rotation picks free models automatically. Choose one to always use it here." else "Rotation uses the chosen model here. Choose it again to go back to automatic.", .{ .size = 12, .color = th.muted, .wrap = true });
+    var matching: std.ArrayList(registry.Entry) = .empty;
+    // Free ones first.
+    for ([_]bool{ true, false }) |free| {
+        for (all) |m| if (m.free == free and widgets.contains(m.id, f.model_search.text())) matching.append(c.alloc(), m) catch break;
+    }
     if (matching.items.len == 0) return;
     var pick: ?[]const u8 = null;
     {
-        const height: f32 = @as(f32, @floatFromInt(@min(matching.items.len, 9))) * 30;
-        var rows = ui.list(c, .{ .count = matching.items.len, .row_height = 30, .height = .{ .px = height } });
+        const height: f32 = @as(f32, @floatFromInt(@min(matching.items.len, 7))) * model_row;
+        var rows = ui.list(c, .{ .count = matching.items.len, .row_height = model_row, .height = .{ .px = height } });
         defer rows.end();
         while (rows.next()) |i| {
-            const m = matching.items[i];
-            const row = ui.div(c).row().wFull().h(30).px(8).gap(8).itemsCenter().rounded(6).hover(x.row_hover).control();
+            const entry = matching.items[i];
+            const m = entry.id;
+            const row = ui.div(c).row().wFull().h(model_row).px(8).gap(8).itemsCenter().rounded(6).hover(x.row_hover).control();
             defer row.end();
             {
-                const name = ui.div(c).column().grow().minW(0);
+                const name = ui.div(c).column().grow().minW(0).gap(2);
                 defer name.end();
                 ui.text(c, m, .{ .size = 12.5, .family = theme.mono, .truncate = .middle });
+                const stated = quotas.summary(c, entry.quota);
+                if (stated.len > 0) ui.text(c, stated, .{ .size = 11, .family = theme.mono, .color = th.muted, .truncate = .ellipsis });
             }
-            const context = for (p.models) |known| {
-                if (std.mem.eql(u8, known.id, m)) break known.context;
-            } else 0;
+            if (entry.free) widgets.tag(c, "free", th.success);
+            const context = entry.context;
             if (context > 0) ui.text(c, c.print("{s} ctx", .{widgets.short(c, context)}), .{ .size = 11, .family = theme.mono, .color = x.faint });
             if (std.mem.eql(u8, m, chosen)) ui.icon(c, "checkmark", .{ .size = 11, .color = th.accent });
             if (row.clicked()) pick = m;

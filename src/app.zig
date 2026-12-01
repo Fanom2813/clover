@@ -18,6 +18,8 @@ const attach = @import("core/attach.zig");
 const Speech = @import("speech/speech.zig").Speech;
 const tasks = @import("tasks.zig");
 const Shells = @import("agent/shells.zig").Shells;
+const cli = @import("cli/cli.zig");
+const Keeper = @import("cli/keeper.zig").Keeper;
 
 pub const View = enum { chat, providers, usage, mcp, skills, agents, settings };
 
@@ -65,6 +67,7 @@ pub const App = struct {
     queue: events.Queue,
     engine: engine.Engine,
     shells: Shells,
+    agents: Keeper,
     tasks: tasks.Tasks,
 
     /// Redraws every window (set by the host; nothing in tests).
@@ -102,6 +105,14 @@ pub const App = struct {
     speech_fields_filled: bool = false,
     search: ui.TextBuffer = .{},
 
+    /// Set when running for real: old model lists are asked for again.
+    live: bool = false,
+    refreshed: i64 = 0,
+
+    /// Where each installed agent's program is, found at start.
+    programs: std.EnumArray(cli.Cli, []const u8) = .initFill(""),
+    programs_arena: std.heap.ArenaAllocator,
+
     /// Whether each provider's key is in the store, asked once.
     keys: std.StringHashMapUnmanaged(bool) = .empty,
     skills_arena: std.heap.ArenaAllocator,
@@ -110,7 +121,7 @@ pub const App = struct {
     models_arena: std.heap.ArenaAllocator,
     models_for: [64]u8 = undefined,
     models_for_len: usize = 0,
-    models_list: []const []const u8 = &.{},
+    models_list: []const registry.Entry = &.{},
     models_listed: bool = false,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map, dir: []const u8) !*App {
@@ -134,14 +145,17 @@ pub const App = struct {
             .queue = .{ .gpa = gpa, .io = io, .wake = noWake, .wake_ctx = a },
             .engine = undefined,
             .shells = .{ .gpa = gpa, .io = io, .environ = environ },
+            .agents = .{ .gpa = gpa, .io = io, .environ = environ, .root = root },
             .tasks = .{ .gpa = gpa, .io = io },
             .chats_arena = .init(gpa),
             .skills_arena = .init(gpa),
             .models_arena = .init(gpa),
             .attach_arena = .init(gpa),
+            .programs_arena = .init(gpa),
             .speech = .init(gpa, io, environ, root, speechWake, a),
         };
-        a.engine = .{ .gpa = gpa, .io = io, .router = &a.route, .ledger = &a.ledger, .pool = &a.pool, .queue = &a.queue, .shells = &a.shells };
+        a.engine = .{ .gpa = gpa, .io = io, .router = &a.route, .ledger = &a.ledger, .pool = &a.pool, .queue = &a.queue, .shells = &a.shells, .agents = &a.agents };
+        a.findAgents();
         a.shells.changed = shellsChanged;
         a.shells.changed_ctx = a;
         a.tasks.queue = &a.queue;
@@ -154,6 +168,7 @@ pub const App = struct {
     pub fn destroy(a: *App) void {
         a.speech.deinit();
         a.engine.deinit();
+        a.agents.deinit();
         a.shells.deinit();
         a.tasks.wait();
         // Whatever the threads still said is dropped.
@@ -185,6 +200,7 @@ pub const App = struct {
         a.queued.deinit(a.gpa);
         a.attached.deinit(a.gpa);
         a.attach_arena.deinit();
+        a.programs_arena.deinit();
         a.search.deinit();
         var it = a.keys.keyIterator();
         while (it.next()) |k| a.gpa.free(k.*);
@@ -282,6 +298,7 @@ pub const App = struct {
         };
         a.keepDraft(own, "");
         history.delete(a.root, own);
+        a.agents.forget(own);
         a.reloadChats();
     }
 
@@ -324,21 +341,42 @@ pub const App = struct {
         a.keys.put(a.gpa, own, present) catch a.gpa.free(own);
     }
 
+    /// Looks for the agents' programs (a few file checks; nothing is run).
+    pub fn findAgents(a: *App) void {
+        _ = a.programs_arena.reset(.retain_capacity);
+        for ([_]cli.Cli{ .claude, .codex, .opencode, .fx }) |kind|
+            a.programs.set(kind, cli.find(a.programs_arena.allocator(), a.io, a.environ, kind) orelse "");
+    }
+
+    pub fn program(a: *const App, p: registry.Provider) []const u8 {
+        return a.programs.get(p.cli);
+    }
+
+    /// Renews old model lists, looking at most every ten minutes.
+    pub fn refreshModels(a: *App) void {
+        if (!a.live) return;
+        const now = util.nowSec(a.io);
+        if (now - a.refreshed < 600) return;
+        a.refreshed = now;
+        a.tasks.refresh(a);
+    }
+
     /// Whether rotation may use the provider now: added, on, and with what it
     /// needs to sign requests.
     pub fn connected(a: *App, p: registry.Provider) bool {
         const s = a.cfg.setting(p.id) orelse return false;
         if (!s.enabled) return false;
+        if (p.cli != .none) return a.program(p).len > 0;
         return p.keyless or a.hasKey(p.id);
     }
 
     /// A provider's models: its own list if asked for, else the catalog's.
-    pub fn modelsOf(a: *App, p: registry.Provider) []const []const u8 {
+    pub fn modelsOf(a: *App, p: registry.Provider) []const registry.Entry {
         if (std.mem.eql(u8, a.models_for[0..a.models_for_len], p.id)) return a.models_list;
         _ = a.models_arena.reset(.retain_capacity);
         const al = a.models_arena.allocator();
         a.models_listed = registry.discovered(al, a.root, p.id).len > 0;
-        a.models_list = registry.models(al, a.root, p) catch &.{};
+        a.models_list = registry.entries(al, a.root, p) catch &.{};
         a.models_for_len = @min(p.id.len, a.models_for.len);
         @memcpy(a.models_for[0..a.models_for_len], p.id[0..a.models_for_len]);
         return a.models_list;
@@ -387,6 +425,8 @@ pub const App = struct {
     pub fn enableProvider(a: *App, id: []const u8, on: bool) void {
         var s = a.cfg.setting(id) orelse config.ProviderSetting{ .id = id };
         s.enabled = on;
+        // A disconnected agent is not left running.
+        if (!on and std.mem.startsWith(u8, id, "cli-")) a.agents.drop();
         a.cfg.putProvider(s) catch |e| a.failed("Could not save", e);
     }
 
@@ -496,6 +536,7 @@ pub const App = struct {
             const id = try util.newId(a.io, al);
             a.conv = try history.Conversation.create(a.gpa, a.root, id, history.titleFrom(if (typed.len > 0) typed else files_sent[0].name));
         }
+        a.refreshModels();
         const conv = &a.conv.?;
         try conv.add(a.root, .{ .role = .user, .content = typed, .files = files_sent, .time = util.nowSec(a.io) });
         a.reloadChats();
@@ -547,7 +588,7 @@ pub const App = struct {
             if (pin_provider.len > 0 and !std.mem.eql(u8, s.id, pin_provider)) continue;
             const p = registry.find(cfg, s.id) orelse continue;
             if (!a.connected(p)) continue;
-            try endpoints.append(al, .{ .id = p.id, .name = p.name, .base_url = p.base_url, .keyless = p.keyless });
+            try endpoints.append(al, .{ .id = p.id, .name = p.name, .base_url = p.base_url, .keyless = p.keyless, .cli = p.cli, .program = a.program(p) });
             try registry.candidates(al, a.root, p, if (pin_model.len > 0 and pin_provider.len > 0) pin_model else s.model, candidates);
         }
     }
@@ -585,6 +626,16 @@ pub const App = struct {
             const body = skills.read(al, a.io, s, "") catch continue;
             try system.print(al, "\n\n# Skill: {s}\n{s}", .{ s.name, body });
         };
+        // Skills loaded above go to installed agents too; what follows is
+        // about Clover's own tools, which they do not have.
+        var agent_text: std.ArrayList(u8) = .empty;
+        try agent_text.appendSlice(al, system.items);
+        // Clover's skills, which agents read as files (their own are off).
+        if (offered.items.len > 0 and use_tools and a.cfg.value.folder.len > 0) {
+            try agent_text.appendSlice(al, "\n\nSkills: when a task calls for one, read the SKILL.md in its directory and follow it.");
+            for (offered.items) |s| try agent_text.print(al, "\n- {s}: {s} ({s})", .{ s.name, util.clip(s.description, 200), s.dir });
+        }
+        const agent_system = std.mem.trim(u8, agent_text.items, "\n");
         if (offered.items.len > 0 and use_tools) {
             try system.appendSlice(al, "\n\nSkills you can load with the use_skill tool when a task calls for one:");
             for (offered.items) |s| try system.print(al, "\n- {s}: {s}", .{ s.name, util.clip(s.description, 200) });
@@ -606,7 +657,14 @@ pub const App = struct {
         if (use_tools and a.cfg.value.folder.len > 0 and folder.len == 0) a.setBanner("The project folder is gone, so this answer has no file or command tools.");
         a.live_len = @min(conv.id.len, a.live_id.len);
         @memcpy(a.live_id[0..a.live_len], conv.id[0..a.live_len]);
+        a.root.dir.createDirPath(a.io, "scratch") catch {};
+        var real: [std.fs.max_path_bytes]u8 = undefined;
+        const scratch = if (a.root.dir.realPathFile(a.io, "scratch", &real)) |n| try al.dupe(u8, real[0..n]) else |_| "";
+
         try a.engine.start(.{
+            .agent_system = agent_system,
+            .chat = conv.id,
+            .scratch = scratch,
             .endpoints = endpoints.items,
             .candidates = candidates.items,
             .round_robin = a.cfg.value.strategy == .round_robin,

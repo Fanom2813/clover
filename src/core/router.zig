@@ -142,6 +142,8 @@ pub const Router = struct {
         if (quota) |q| {
             if (q.requests_left == 0 and q.requests_reset > now) return false;
             if (q.tokens_left == 0 and q.tokens_reset > now) return false;
+            if (q.plan.session_used >= 100 and q.plan.session_reset > now) return false;
+            if (q.plan.week_used >= 100 and q.plan.week_reset > now) return false;
         }
         return true;
     }
@@ -179,6 +181,8 @@ pub const Router = struct {
             if (quotas[i]) |q| {
                 if (q.requests_left == 0) wait = @max(wait, q.requests_reset - now);
                 if (q.tokens_left == 0) wait = @max(wait, q.tokens_reset - now);
+                if (q.plan.session_used >= 100) wait = @max(wait, q.plan.session_reset - now);
+                if (q.plan.week_used >= 100) wait = @max(wait, q.plan.week_reset - now);
             }
             best = if (best) |b| @min(b, wait) else wait;
         }

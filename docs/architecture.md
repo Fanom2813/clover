@@ -11,6 +11,7 @@ src/chat/           one turn on its own thread: rotate, stream, run tools
 src/agent/          the project-folder tools, permission modes, command processes
 src/core/           config, history, usage, router, registry, HTTP, secrets, OAuth
 src/providers/      the wire protocol and rate-limit headers
+src/cli/            installed agents (claude, codex, opencode)
 src/mcp/ src/skills/
 src/platform/       Keychain, Credential Manager, Secret Service
 src/catalog/        the provider database compiled in (generated)
@@ -103,6 +104,42 @@ their approvals and background work. Clover talks to plain model APIs, so
   being waited on, not background ones; quitting ends all. At most 8 run at once.
 - Nothing polls while idle: output wakes the interface, coalesced to one wake
   per redraw.
+
+## Installed agents
+
+`src/cli/` runs Claude Code, Codex, opencode and fx (`fx acp`) as providers. Each speaks its
+own line-delimited JSON, driven directly from Zig (no SDK, no Node code of
+ours): `claude -p` stream-json, `codex app-server`, `opencode acp`.
+
+- **One process** (`keeper.zig`), however many chats. Kept while in use, closed
+  after 2 idle minutes, on a failure, on disconnecting or on quit. Codex and
+  opencode change thread or session inside it and let the previous one go.
+  Claude Code holds one conversation, so another chat restarts it. Model and
+  permission mode change in place; Stop interrupts and keeps the process
+  (killed only if it has not given up in 5 s). A later start resumes the
+  agent's own session.
+- **Only Clover's MCP servers and skills.** The user's are switched off for
+  these runs: Claude Code by `--safe-mode` (without MCP servers) or its
+  separate off-switches (with them), and only the tools the work needs; Codex
+  by `--disable` for apps, plugins, hooks and the like, its own MCP servers
+  disabled by name, and skill instructions off; opencode by an empty settings
+  directory (`agent-config/` in the data folder) and its skill tool denied.
+  Clover's servers are passed in (secrets in the environment or down the pipe,
+  never in arguments) and ask like any other tool. Clover's skills are named in
+  the instructions, to be read as files, when a project is open.
+- **Only what is new is sent**, including what other providers answered in
+  between. If the chat was edited or cut, the folder changed, or the agent will
+  not resume, a new session gets the whole transcript. Pictures are not passed.
+- Session ids are in `agents/<chat>.json`, with a hash of what they have seen.
+- T3 Code, which this follows, also keeps sessions 2 minutes and resumes them
+  (`ProviderSessionManager.ts`).
+- **Permissions** follow Clover's mode; their questions appear in Clover's
+  approval dialog, and in *Full access* Clover answers yes. Without a project
+  folder they run in an empty directory with their own tools refused.
+- **Limits** reported by `claude` and `codex` (share of plan windows used) are
+  shown on Usage, and a full window is skipped until its reset.
+- Not used: `codex exec` / `opencode run` (no way to ask back), and
+  `opencode run`'s shared background service.
 
 ## Voice input
 

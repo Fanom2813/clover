@@ -40,6 +40,8 @@ fn handle(path: []const u8, head: []const u8, body: []const u8) mock.Reply {
         if (flaky_calls.fetchAdd(1, .acq_rel) < 2) return .{ .status = 429, .body = "{\"error\":{\"message\":\"Provider returned error\"}}" };
         return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"back\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" };
     }
+    if (std.mem.eql(u8, path, "/good/models"))
+        return .{ .body = "{\"data\":[{\"id\":\"live-model\",\"context_length\":9000}]}" };
     if (std.mem.eql(u8, path, "/cut/chat/completions"))
         return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n" };
     if (std.mem.eql(u8, path, "/mcp")) {
@@ -298,6 +300,68 @@ test "the OAuth listener takes the browser's callback" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     try std.testing.expectEqualStrings("c1", try flow.wait(arena.allocator()));
+}
+
+test "an old model list of a connected provider is renewed in the background" {
+    const registry = @import("core/registry.zig");
+    const App = @import("app.zig").App;
+    const server = try mock.Server.start(gpa, io, handle);
+    defer server.stop(gpa);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    var buf: [400]u8 = undefined;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = try std.fmt.bufPrint(&buf, "{{\"providers\":[{{\"id\":\"mine\"}}],\"custom\":[{{\"id\":\"mine\",\"name\":\"Mine\",\"base_url\":\"http://127.0.0.1:{d}/good\",\"keyless\":true}}]}}", .{server.port}) });
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    const app = try App.create(gpa, io, &environ, dir);
+    defer app.destroy();
+    app.live = true;
+    app.refreshModels();
+    while (app.tasks.active.load(.acquire) > 0) try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+    _ = app.drain();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const got = registry.discovered(arena.allocator(), app.root, "mine");
+    try std.testing.expectEqual(1, got.len);
+    try std.testing.expectEqual(9000, got[0].context);
+    try std.testing.expect(!app.tasks.status.getPtr(.refresh).running);
+}
+
+// Opt in with CLOVER_LIVE=1: real public model lists, read and chosen from.
+test "live: model lists say what is free" {
+    if (std.c.getenv("CLOVER_LIVE") == null) return error.SkipZigTest;
+    const catalog = @import("catalog/catalog.zig");
+    const registry = @import("core/registry.zig");
+    const openai = @import("providers/openai.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root: files.Root = .{ .io = io, .dir = tmp.dir, .path = "" };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (catalog.builtin_providers) |p| {
+        for ([_][]const u8{ "openrouter", "kilo-code", "ovhcloud", "llm7", "nvidia", "sambanova" }) |id| {
+            if (std.mem.eql(u8, p.id, id)) break;
+        } else continue;
+        const r = try net.fetch(a, .{ .url = try std.fmt.allocPrint(a, "{s}/models", .{p.base_url}), .idle_timeout = 30 }, 4 << 20);
+        try std.testing.expectEqual(200, r.status);
+        try registry.saveDiscovered(gpa, root, p.id, try openai.modelList(a, r.body), 1);
+        var free: usize = 0;
+        var sized: usize = 0;
+        const all = try registry.entries(a, root, p);
+        for (all) |m| {
+            free += @intFromBool(m.free);
+            sized += @intFromBool(m.context > 0);
+        }
+        var picked: std.ArrayList(router.Candidate) = .empty;
+        try registry.candidates(a, root, p, "", &picked);
+        std.debug.print("{s}: {d} listed, {d} free, {d} with context; rotation:", .{ p.id, all.len, free, sized });
+        for (picked.items) |c| std.debug.print(" {s}", .{c.model});
+        std.debug.print("\n", .{});
+        try std.testing.expect(picked.items.len > 0);
+    }
 }
 
 // Opt in with CLOVER_LIVE=1: one real request to OVHcloud's keyless free

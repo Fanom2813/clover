@@ -189,8 +189,11 @@ test "every screen draws, in both appearances" {
 test "screenshots when asked" {
     const out = std.mem.span(std.c.getenv("CLOVER_SHOTS") orelse return);
     var f: Fixture = undefined;
-    try f.init("{\"providers\":[{\"id\":\"ollama\"}]}");
+    try f.init("{\"providers\":[{\"id\":\"ollama\"},{\"id\":\"cli-claude\"},{\"id\":\"groq\"}]}");
     defer f.deinit();
+    try f.app.ledger.record(.{ .provider = "groq", .model = "openai/gpt-oss-120b", .tokens_in = 5200, .tokens_out = 900 });
+    try f.app.ledger.setPlan("cli-claude", .{ .session_used = 30, .session_reset = 4000000000, .week_used = 44, .week_reset = 4000000000 });
+    f.app.programs.set(.claude, "/usr/local/bin/claude");
     try f.tmp.dir.createDirPath(io, "chats");
     try f.tmp.dir.writeFile(io, .{ .sub_path = "chats/demo.jsonl", .data = demo });
     f.app.reloadChats();
@@ -218,6 +221,16 @@ test "screenshots when asked" {
         f.app.view = view;
         try S.shot(&t, out, @tagName(view));
     }
+    f.app.view = .providers;
+    f.main.forms.select("groq");
+    try S.shot(&t, out, "p-groq");
+    f.main.forms.select("cli-claude");
+    try S.shot(&t, out, "p-claude");
+    var tall: ui.Tester = undefined;
+    try tall.init(gpa, .init(&f.main, root_view.Main.view), .{ .width = 1160, .height = 1600, .dark = true });
+    defer tall.deinit();
+    f.app.view = .usage;
+    try S.shot(&tall, out, "tall");
     var small: ui.Tester = undefined;
     try small.init(gpa, .init(&f.main, root_view.Main.compact), .{ .width = 380, .height = 520, .dark = true });
     defer small.deinit();

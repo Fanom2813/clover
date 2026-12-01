@@ -284,26 +284,67 @@ pub fn errorMessage(arena: std.mem.Allocator, response: []const u8) []const u8 {
     return util.clip(response, 300);
 }
 
-/// The model ids in a `/models` response.
-pub fn modelIds(arena: std.mem.Allocator, response: []const u8) ![]const []const u8 {
-    const Item = struct { id: ?[]const u8 = null, name: ?[]const u8 = null };
-    const List = struct { data: ?[]const Item = null, models: ?[]const Item = null };
-    const items = if (response.len > 0 and response[0] == '[')
-        try util.fromJson([]const Item, arena, response)
-    else blk: {
-        const l = try util.fromJson(List, arena, response);
-        break :blk l.data orelse l.models orelse return error.NoModels;
+/// What a model costs, by the provider's own list.
+pub const Price = enum { unknown, free, paid };
+
+/// A model as the provider lists it. 0 and `unknown`: it did not say.
+pub const Found = struct {
+    id: []const u8,
+    context: u32 = 0,
+    price: Price = .unknown,
+};
+
+/// Reads `GET /models`. Providers differ in what they add to the id.
+pub fn modelList(arena: std.mem.Allocator, response: []const u8) ![]const Found {
+    const Value = std.json.Value;
+    const root = try std.json.parseFromSliceLeaky(Value, arena, response, .{});
+    const items: Value = switch (root) {
+        .array => root,
+        .object => |o| o.get("data") orelse o.get("models") orelse return error.NoModels,
+        else => return error.NoModels,
     };
-    var out: std.ArrayList([]const u8) = .empty;
-    for (items) |m| {
-        var id = m.id orelse m.name orelse continue;
+    if (items != .array) return error.NoModels;
+    var out: std.ArrayList(Found) = .empty;
+    for (items.array.items) |m| {
+        if (m != .object) continue;
+        const named = m.object.get("id") orelse m.object.get("name") orelse continue;
+        if (named != .string) continue;
+        var id = named.string;
         // Google lists "models/<id>".
         if (std.mem.startsWith(u8, id, "models/")) id = id["models/".len..];
         if (id.len == 0 or id.len > 160) continue;
-        try out.append(arena, id);
+        try out.append(arena, .{ .id = id, .context = contextOf(m), .price = priceOf(m) });
         if (out.items.len == 2000) break;
     }
     return out.items;
+}
+
+fn contextOf(m: std.json.Value) u32 {
+    for ([_][]const u8{ "context_length", "context_window", "max_context_length", "max_input_tokens" }) |name| {
+        const v = m.object.get(name) orelse continue;
+        if (v == .integer and v.integer > 0 and v.integer <= std.math.maxInt(u32)) return @intCast(v.integer);
+    }
+    return 0;
+}
+
+/// Free only if every price stated is zero.
+fn priceOf(m: std.json.Value) Price {
+    const pricing = m.object.get("pricing") orelse return .unknown;
+    if (pricing != .object) return .unknown;
+    var stated = false;
+    for ([_][]const u8{ "prompt", "completion", "input", "output", "input_price", "output_price" }) |name| {
+        const v = pricing.object.get(name) orelse continue;
+        const n: f64 = switch (v) {
+            .integer => |i| @floatFromInt(i),
+            .float => |f| f,
+            .string => |s| std.fmt.parseFloat(f64, s) catch continue,
+            else => continue,
+        };
+        // A negative price is a router's "it depends".
+        if (n != 0) return if (n > 0) .paid else .unknown;
+        stated = true;
+    }
+    return if (stated) .free else .unknown;
 }
 
 test "a streamed answer with text, reasoning, usage and a split tool call" {
@@ -354,9 +395,13 @@ test "error and model list shapes" {
     try std.testing.expectEqualStrings("no", errorMessage(a, "[{\"error\":{\"message\":\"no\"}}]"));
     try std.testing.expectEqualStrings("d", errorMessage(a, "{\"detail\":\"d\"}"));
     try std.testing.expectEqualStrings("plain", errorMessage(a, "plain\n"));
-    const ids = try modelIds(a, "{\"data\":[{\"id\":\"models/g\"},{\"id\":\"b\"}]}");
-    try std.testing.expectEqualStrings("g", ids[0]);
+    const ids = try modelList(a, "{\"data\":[{\"id\":\"models/g\"},{\"id\":\"b\"}]}");
+    try std.testing.expectEqualStrings("g", ids[0].id);
     try std.testing.expectEqual(2, ids.len);
+    const priced = try modelList(a, "[{\"id\":\"z\",\"context_length\":4096,\"pricing\":{\"prompt\":\"0\",\"completion\":\"0\"}},{\"id\":\"p\",\"max_context_length\":9,\"pricing\":{\"input\":0,\"output\":0.5}},{\"id\":\"r\",\"pricing\":{\"prompt\":\"-1\"}}]");
+    try std.testing.expect(priced[0].price == .free and priced[0].context == 4096);
+    try std.testing.expect(priced[1].price == .paid and priced[1].context == 9);
+    try std.testing.expect(priced[2].price == .unknown);
 }
 
 test "a reasoning effort is sent only when chosen" {

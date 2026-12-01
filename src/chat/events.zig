@@ -2,7 +2,7 @@
 const std = @import("std");
 const history = @import("../core/history.zig");
 
-pub const TaskKind = enum { discover, account, sign_in, probe };
+pub const TaskKind = enum { discover, account, sign_in, probe, refresh };
 
 pub const Event = union(enum) {
     /// A request went out to this provider and model.

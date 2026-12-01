@@ -16,6 +16,9 @@ const skills = @import("../skills/skills.zig");
 const events = @import("events.zig");
 const tools = @import("tools.zig");
 const coding = @import("../agent/coding.zig");
+const catalog = @import("../catalog/catalog.zig");
+const cli = @import("../cli/cli.zig");
+const Keeper = @import("../cli/keeper.zig").Keeper;
 const edits = @import("../agent/edits.zig");
 const Shells = @import("../agent/shells.zig").Shells;
 
@@ -24,6 +27,9 @@ pub const Endpoint = struct {
     name: []const u8,
     base_url: []const u8,
     keyless: bool,
+    /// An installed agent instead of a web API, and where its program is.
+    cli: catalog.Cli = .none,
+    program: []const u8 = "",
 };
 
 /// Everything a turn needs, copied so the UI may go on changing its own.
@@ -39,6 +45,13 @@ pub const Job = struct {
     /// Where the coding tools work; empty offers none.
     folder: []const u8 = "",
     mode: config.Mode = .supervised,
+    /// For installed agents, which have their own tools: the instructions
+    /// without those about Clover's, and an empty directory to work in when
+    /// there is no project.
+    agent_system: []const u8 = "",
+    /// The chat's id, under which agents' sessions are remembered.
+    chat: []const u8 = "",
+    scratch: []const u8 = "",
 };
 
 pub const Decision = enum(u8) { pending, once, always, deny };
@@ -57,6 +70,8 @@ pub const Engine = struct {
     pool: *tools.Pool,
     queue: *events.Queue,
     shells: ?*Shells = null,
+    /// Runs the installed agents.
+    agents: ?*Keeper = null,
     /// The user asked for the command being waited on to carry on alone.
     to_background: std.atomic.Value(bool) = .init(false),
     /// The command the turn is waiting on, or 0.
@@ -187,7 +202,7 @@ pub const Engine = struct {
     }
 
     fn generate(e: *Engine, a: std.mem.Allocator, job: Job, messages: []const history.Message, offered: []const openai.Tool) !Outcome {
-        if (job.candidates.len == 0) return .{ .failed = .{ .why = "No provider is connected. Open Providers and add a key, or connect a keyless one." } };
+        if (job.candidates.len == 0) return .{ .failed = .{ .why = "No provider is connected. Open Providers and add a key, or connect a keyless one. A connected one with no models yet needs Discover." } };
         const quotas = try a.alloc(?usage.Quota, job.candidates.len);
         for (job.candidates, quotas) |c, *q| q.* = e.ledger.quota(c.provider);
         var now = util.nowSec(e.io);
@@ -219,7 +234,11 @@ pub const Engine = struct {
                     if (std.mem.eql(u8, x.id, c.provider)) break x;
                 } else continue;
                 for (down.items) |id| if (std.mem.eql(u8, id, c.provider)) continue :pass;
-                switch (try e.attempt(a, job, endpoint, c, messages, offered, retries == 0)) {
+                const outcome = if (endpoint.cli == .none)
+                    try e.attempt(a, job, endpoint, c, messages, offered, retries == 0)
+                else
+                    try e.attemptAgent(a, job, endpoint, c, messages, retries == 0);
+                switch (outcome) {
                     .answered => |m| return .{ .answered = m },
                     .failed => |f| {
                         last = try std.fmt.allocPrint(a, "{s} ({s}): {s}", .{ endpoint.name, c.model, f.why });
@@ -424,6 +443,106 @@ pub const Engine = struct {
         }
     }
 
+    const AgentSink = struct {
+        e: *Engine,
+        source: []const u8,
+
+        fn content(p: *anyopaque, text: []const u8) void {
+            const s: *AgentSink = @ptrCast(@alignCast(p));
+            s.e.queue.push(.{ .content = text });
+        }
+
+        fn reasoning(p: *anyopaque, text: []const u8) void {
+            const s: *AgentSink = @ptrCast(@alignCast(p));
+            s.e.queue.push(.{ .reasoning = text });
+        }
+
+        fn say(p: *anyopaque, text: []const u8) void {
+            const s: *AgentSink = @ptrCast(@alignCast(p));
+            s.e.notice("{s}", .{text});
+        }
+
+        fn ask(p: *anyopaque, tool: []const u8, detail: []const u8) bool {
+            const s: *AgentSink = @ptrCast(@alignCast(p));
+            const a = s.e.job_arena.allocator();
+            // "Allow for this session" is for that exact request.
+            const key = std.fmt.allocPrint(a, "agent\x00{s}\x00{s}\x00{s}", .{ s.source, tool, detail }) catch return false;
+            const title = std.fmt.allocPrint(a, "{s} wants to use {s}", .{ s.source, tool }) catch return false;
+            return s.e.approve(key, title, detail) catch false;
+        }
+    };
+
+    /// One answer from an installed agent, which runs its own tools.
+    fn attemptAgent(e: *Engine, a: std.mem.Allocator, job: Job, endpoint: Endpoint, c: router.Candidate, messages: []const history.Message, first: bool) !Outcome {
+        const agents = e.agents orelse return .{ .failed = .{ .why = "installed agents are not available" } };
+        if (endpoint.program.len == 0) return .{ .failed = .{ .why = "it is not installed on this computer" } };
+        const name = cli.name(endpoint.cli);
+        e.queue.push(.{ .started = .{ .provider = endpoint.name, .model = c.model } });
+        var sink: AgentSink = .{ .e = e, .source = name };
+        // Clover's MCP servers go with it; the agent's own are switched off.
+        var servers: std.ArrayList(cli.Mcp) = .empty;
+        defer for (servers.items) |m| {
+            for (m.env) |v| std.crypto.secureZero(u8, @constCast(v.value));
+            std.crypto.secureZero(u8, @constCast(m.token));
+        };
+        for (job.mcp) |server| try servers.append(a, withSecrets(a, server) catch |x| {
+            e.notice("MCP server {s}: {s}", .{ server.name, describe(x) });
+            continue;
+        });
+        const outcome = agents.answer(a, job.chat, messages, .{
+            .kind = endpoint.cli,
+            .program = endpoint.program,
+            .cwd = if (job.folder.len > 0) job.folder else job.scratch,
+            .project = job.folder.len > 0,
+            .mode = job.mode,
+            .model = c.model,
+            .effort = job.effort,
+            .system = job.agent_system,
+            .prompt = "",
+            .mcp = servers.items,
+            .home = try std.fs.path.join(a, &.{ std.fs.path.dirname(job.scratch) orelse job.scratch, "agent-config" }),
+        }, .{ .ctx = &sink, .content = AgentSink.content, .reasoning = AgentSink.reasoning, .notice = AgentSink.say, .approve = AgentSink.ask }, &e.cancel) catch |x| {
+            const why = try std.fmt.allocPrint(a, "{s} could not be run: {s}", .{ name, describe(x) });
+            if (first) try e.router.failed(c, .transient, why, util.nowSec(e.io));
+            return .{ .failed = .{ .why = why, .kind = .transient } };
+        };
+
+        const answer = outcome.answer;
+        if (outcome.pictures_left_out) e.notice("Pictures are not passed to {s}; it sees the text only.", .{name});
+
+        const cancelled = e.cancel.load(.acquire);
+        const failed = answer.problem.len > 0 and !cancelled;
+        const produced = answer.content.items.len > 0 or answer.acted;
+        const reported = answer.tokens_in != null and answer.tokens_out != null;
+        const tokens_in = answer.tokens_in orelse util.estimateTokens(outcome.prompt_len);
+        const tokens_out = answer.tokens_out orelse util.estimateTokens(answer.content.items.len + answer.reasoning.items.len);
+        e.ledger.record(.{ .provider = c.provider, .model = c.model, .failed = failed, .tokens_in = if (produced or !failed) tokens_in else 0, .tokens_out = if (produced or !failed) tokens_out else 0, .estimated = !reported }) catch {};
+        if (answer.plan) |plan| e.ledger.setPlan(c.provider, plan) catch {};
+
+        if (failed) {
+            const kind = agentFailure(answer.problem);
+            if (first) try e.router.failed(c, kind, answer.problem, util.nowSec(e.io));
+            // Nothing done yet: another provider can answer cleanly.
+            if (!produced) return .{ .failed = .{ .why = answer.problem, .kind = kind } };
+            e.notice("{s} stopped partway: {s}", .{ name, answer.problem });
+        } else if (!cancelled) e.router.succeeded(c);
+        if (cancelled and !produced) return error.Cancelled;
+
+        const content = if (answer.content.items.len > 0) answer.content.items else if (failed) try std.fmt.allocPrint(a, "{s} stopped after using tools: {s}", .{ name, answer.problem }) else if (cancelled) "Stopped." else if (answer.refused) try std.fmt.allocPrint(a, "{s} ended without a reply after a request was not allowed.", .{name}) else "Done.";
+        const m: history.Message = .{
+            .role = .assistant,
+            .content = content,
+            .reasoning = answer.reasoning.items,
+            .provider = endpoint.name,
+            .model = c.model,
+            .tokens_in = tokens_in,
+            .tokens_out = tokens_out,
+            .estimated = !reported,
+            .time = util.nowSec(e.io),
+        };
+        return .{ .answered = try events.dupe(a, m) };
+    }
+
     const ToolResult = struct { text: []const u8 };
 
     /// Asks the user, unless `key` was already allowed for this session.
@@ -555,6 +674,28 @@ pub const Engine = struct {
         }
     }
 };
+
+fn withSecrets(a: std.mem.Allocator, server: config.McpServer) !cli.Mcp {
+    const env = try a.alloc(cli.Mcp.Var, server.env.len);
+    for (server.env, env) |name, *v| v.* = .{ .name = name, .value = try secrets.get(a, try tools.Pool.account(a, server.name, name)) orelse return error.MissingSecret };
+    const http = server.kind == .http;
+    const token: []const u8 = if (http) try secrets.get(a, try tools.Pool.account(a, server.name, "token")) orelse "" else "";
+    return .{ .name = server.name, .http = http, .command = server.command, .url = server.url, .env = env, .token = token };
+}
+
+/// What an agent's words for its failure mean to rotation.
+fn agentFailure(why: []const u8) router.Failure {
+    const has = struct {
+        fn any(text: []const u8, words: []const []const u8) bool {
+            for (words) |w| if (std.ascii.findIgnoreCase(text, w) != null) return true;
+            return false;
+        }
+    }.any;
+    if (has(why, &.{ "usage limit", "rate limit", "quota", "429" })) return .{ .rate_limited = null };
+    if (has(why, &.{ "log in", "login", "sign in", "signed in", "api key", "unauthorized", "authenticat", "401" })) return .transient;
+    if (has(why, &.{"model"})) return .model;
+    return .request;
+}
 
 /// A provider that echoes the key in its error must not get it onto the screen
 /// or into the conversation file.

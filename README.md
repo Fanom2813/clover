@@ -28,9 +28,12 @@ and Apple Silicon builds compile but have **not been run** — see
 
 1. **Providers**: choose one, paste its API key (or *Connect* for keyless ones,
    or *Sign in with OpenRouter*). Keys go only to the OS credential store.
+   Installed `claude`, `codex`, `opencode` and `fx` appear there too: *Connect* one
+   to use its own sign-in. Nothing of theirs runs between answers.
 2. Chat. *Auto rotate* tries your providers in order; pin a model from the
    composer when you want one in particular.
-3. **Usage** shows what was spent and what providers say is left.
+3. **Usage** shows what was spent against each free tier's listed limits, and
+   what providers say is left.
 4. **MCP servers**, **Skills** and **Agents** add tools and instructions.
 5. **Project folder** (composer): the model can then read and edit files and run
    commands there. *Supervised* (the default) asks before each command and

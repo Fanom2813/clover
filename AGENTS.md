@@ -12,6 +12,10 @@ Act as a senior software engineer responsible for building **Clover** into a pro
 - Avoid unnecessary dependencies, abstractions, duplication, and complexity.
 - Never sacrifice performance or native integration for development convenience.
 
+## Current Platform Focus
+- For now, work on macOS only (the owner's Mac). Do not spend time building, cross-compiling, testing or fixing Linux and Windows.
+- This overrides the cross-platform items below until the owner says otherwise. Keep platform code separated so they can be picked up later.
+
 ## Implementation Rules
 - No Electron, Tauri, WebViews, embedded browsers, Docker requirements, or unnecessary external runtimes.
 - Use genuine native UI components on macOS, Windows, and Linux.

@@ -208,6 +208,8 @@ Clover is complete only when:
 
 ## Implementation status (2026-12-01)
 
+Current focus: macOS only (see `AGENTS.md`).
+
 The requirements above are unchanged. What has been built, and what is not yet
 verified or implemented, is recorded in `README.md`,
 `docs/architecture.md`, `docs/providers.md`, `docs/performance.md` and

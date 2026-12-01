@@ -10,6 +10,7 @@ const util = @import("core/util.zig");
 const oauth = @import("core/oauth.zig");
 const openai = @import("providers/openai.zig");
 const engine = @import("chat/engine.zig");
+const cli = @import("cli/cli.zig");
 const App = @import("app.zig").App;
 
 pub const Result = struct {
@@ -92,6 +93,7 @@ pub const Tasks = struct {
                 app.rememberKey("openrouter", true);
                 app.route.reset("openrouter");
                 app.enableProvider("openrouter", true);
+                if (registry.find(app.cfg.value, "openrouter")) |p| t.discover(app, p);
             }
         }
     }
@@ -103,6 +105,7 @@ pub const Tasks = struct {
         id: []const u8,
         base: []const u8,
         keyless: bool,
+        refusal: []const u8 = "refused",
     };
 
     fn spawnFetch(t: *Tasks, app: *App, p: registry.Provider, kind: events.TaskKind, comptime run: fn (*Fetch) void) void {
@@ -149,16 +152,99 @@ pub const Tasks = struct {
     }
 
     pub fn discover(t: *Tasks, app: *App, p: registry.Provider) void {
-        t.spawnFetch(app, p, .discover, discoverRun);
+        if (p.cli == .none) return t.spawnFetch(app, p, .discover, discoverRun);
+        // The program's path goes where the address would.
+        var agent = p;
+        agent.base_url = app.program(p);
+        if (agent.base_url.len == 0) return;
+        switch (p.cli) {
+            .none => {},
+            inline else => |kind| t.spawnFetch(app, agent, .discover, agentModels(kind)),
+        }
+    }
+
+    fn agentModels(comptime kind: cli.Cli) fn (*Fetch) void {
+        return struct {
+            fn run(f: *Fetch) void {
+                const a = f.arena.allocator();
+                const ids = cli.models(a, f.t.io, f.app.environ, kind, f.base, std.fs.path.join(a, &.{ f.app.root.path, "agent-config" }) catch "") catch |e| return done(f, .discover, false, engine.describe(e));
+                const list = a.alloc(registry.Found, ids.len) catch return done(f, .discover, false, "out of memory");
+                for (ids, list) |id, *m| m.* = .{ .id = id };
+                registry.saveDiscovered(a, f.app.root, f.id, list, util.nowSec(f.t.io)) catch |e| return done(f, .discover, false, @errorName(e));
+                done(f, .discover, true, std.fmt.allocPrint(a, "{d} models listed", .{ids.len}) catch "listed");
+            }
+        }.run;
     }
 
     fn discoverRun(f: *Fetch) void {
+        var buf: [300]u8 = undefined;
+        const n = listModels(f) catch |e| return done(f, .discover, false, switch (e) {
+            error.Refused => f.refusal,
+            error.NoModels, error.SyntaxError, error.UnexpectedEndOfInput => "The model list was not understood.",
+            else => engine.describe(e),
+        });
+        done(f, .discover, true, std.fmt.bufPrint(&buf, "{d} models listed", .{n}) catch "listed");
+    }
+
+    /// Asks the provider for its models and keeps the answer.
+    fn listModels(f: *Fetch) !usize {
         const a = f.arena.allocator();
-        const r = get(f, "/models") catch |e| return done(f, .discover, false, engine.describe(e));
-        if (r.status != 200) return done(f, .discover, false, std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ r.status, openai.errorMessage(a, r.body) }) catch "refused");
-        const ids = openai.modelIds(a, r.body) catch return done(f, .discover, false, "The model list was not understood.");
-        registry.saveDiscovered(a, f.app.root, f.id, ids) catch |e| return done(f, .discover, false, @errorName(e));
-        done(f, .discover, true, std.fmt.allocPrint(a, "{d} models listed", .{ids.len}) catch "listed");
+        const r = try get(f, "/models");
+        if (r.status != 200) {
+            f.refusal = std.fmt.allocPrint(a, "HTTP {d}: {s}", .{ r.status, openai.errorMessage(a, r.body) }) catch "refused";
+            return error.Refused;
+        }
+        const list = try openai.modelList(a, r.body);
+        if (list.len == 0) return error.NoModels;
+        try registry.saveDiscovered(a, f.app.root, f.id, list, util.nowSec(f.t.io));
+        return list.len;
+    }
+
+    const Stale = struct {
+        t: *Tasks,
+        app: *App,
+        arena: std.heap.ArenaAllocator,
+        providers: std.ArrayList(registry.Provider) = .empty,
+
+        /// One at a time, in the background; a failure is tried again later.
+        fn run(s: *Stale) void {
+            for (s.providers.items) |p| {
+                var f: Fetch = .{ .t = s.t, .app = s.app, .arena = .init(s.t.gpa), .id = p.id, .base = p.base_url, .keyless = p.keyless };
+                defer f.arena.deinit();
+                _ = listModels(&f) catch {};
+            }
+            s.t.finish(.refresh, "", true, "");
+            s.drop();
+        }
+
+        fn drop(s: *Stale) void {
+            const gpa = s.t.gpa;
+            s.arena.deinit();
+            gpa.destroy(s);
+        }
+    };
+
+    /// Asks again for the lists of connected providers that are a day old.
+    pub fn refresh(t: *Tasks, app: *App) void {
+        if (t.status.getPtr(.refresh).running) return;
+        const s = t.gpa.create(Stale) catch return;
+        s.* = .{ .t = t, .app = app, .arena = .init(t.gpa) };
+        const a = s.arena.allocator();
+        const now = util.nowSec(t.io);
+        for (app.cfg.value.providers) |setting| {
+            const p = registry.find(app.cfg.value, setting.id) orelse continue;
+            if (p.cli != .none or !app.connected(p) or !registry.stale(a, app.root, p.id, now)) continue;
+            var copy = p;
+            copy.id = a.dupe(u8, p.id) catch continue;
+            copy.base_url = a.dupe(u8, p.base_url) catch continue;
+            s.providers.append(a, copy) catch continue;
+        }
+        if (s.providers.items.len == 0 or !t.begin(.refresh, "", "")) return s.drop();
+        const thread = std.Thread.spawn(.{}, Stale.run, .{s}) catch {
+            t.abandon(.refresh);
+            return s.drop();
+        };
+        thread.detach();
     }
 
     /// OpenRouter reports the key's own usage; others have no such endpoint.

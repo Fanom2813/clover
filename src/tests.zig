@@ -27,5 +27,8 @@ test {
     _ = @import("agent/shells.zig");
     _ = @import("agent/edits.zig");
     _ = @import("agent/coding.zig");
+    _ = @import("cli/transcript.zig");
     _ = @import("integration_tests.zig");
+    _ = @import("cli/keeper.zig");
+    _ = @import("cli_tests.zig");
 }

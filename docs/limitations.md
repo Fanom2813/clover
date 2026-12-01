@@ -18,6 +18,61 @@
   third-party servers.
 - **Accessibility**: custom buttons are labelled; VoiceOver was not tried.
 
+## Installed agents
+
+Checked on this Mac on 2026-12-01 with Claude Code 2.1.333, Codex 0.172.0 and
+opencode 2.4.2: a refused command did nothing, an allowed one ran, a chat with
+no folder answered, and no new process stayed. Not clicked through in the real
+window. Their protocols change between versions; the tests use a fake agent.
+
+- They are heavy while answering: `opencode acp` starts a private server of
+  about 465 MB besides itself (130 MB). It ends with the answer. Claude Code's
+  and Codex's memory was not measured.
+- A cold start adds seconds. Measured once each, short prompts: first / warm /
+  resumed: Claude Code 1.8 / 0.8 / 1.7 s, Codex 7.7 / 2.0 / 8.2 s, opencode
+  18.9 / 3.1 / 9.5 s.
+- The agent stays in memory for up to 2 idle minutes after an answer.
+- Claude Code restarts when you send in a different chat.
+- Agents save these sessions, so Clover's chats appear in their own histories,
+  and deleting a chat in Clover does not delete the agent's copy.
+- Your own MCP servers, skills, plugins and hooks are not loaded. For opencode
+  this also hides models and sign-ins that come from your plugins or your
+  `opencode.json` (87 models became 57 here).
+- Codex can still list your skill files; they are left out of its instructions,
+  which was not checked by asking a model.
+- Memory while warm, one run: Claude Code about 250 MB, Codex 140 MB, opencode
+  615 MB (its own two processes), each including one small test MCP server.
+- Claude Code gets Read, Edit, Write, Glob, Grep, Bash and web tools only.
+- Codex and Claude Code let some read-only commands through without asking.
+- Their tool use shows as a notice while running; it is not kept in the chat.
+- Skills reach them only with a project open (they read the files).
+
+## Model lists
+
+- Before Discover has run, a provider shows only the few built-in names.
+- Free models without a built-in ranking are tried by context size, which says
+  nothing of quality. Pin a model if that matters.
+- Context size shows only where the provider lists it.
+- A provider whose list is unreachable keeps its last one.
+
+## fx
+
+- **Not tried with a model that answered** (its provider here was down).
+  Verified against the real program: the handshake, a new session, its modes
+  and model list. Replies, approvals, resume, MCP and memory are not.
+- It is given an empty `HOME` so your skills are not loaded, so commands it
+  runs do not see your dotfiles (`git` settings, for one). Whether that keeps
+  a Keychain sign-in working is untested.
+- MCP servers set up in fx itself are not switched off (none were set up here).
+
+## Free-tier figures
+
+- Parsed from public lists; not verified with accounts.
+- "Used" counts only what Clover sent from this computer. A day is the UTC day
+  and a month the last 30 days, which may differ from a provider's own reset.
+- Rotation does not skip a provider because Clover's count reached a listed
+  limit; it waits for the provider to refuse.
+
 ## Coding tools: limits to revisit
 
 Recorded 2026-12-01. Tick one off when it is built or checked.

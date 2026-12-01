@@ -112,6 +112,7 @@ pub fn card(c: *Context) ui.Div {
 /// "1234" → "1.2k": counts that fit a table.
 pub fn short(c: *Context, n: u64) []const u8 {
     const f: f64 = @floatFromInt(n);
+    if (n >= 1_000_000_000) return c.print("{d:.1}B", .{f / 1e9});
     if (n >= 1_000_000) return c.print("{d:.1}M", .{f / 1e6});
     if (n >= 10_000) return c.print("{d:.0}k", .{f / 1e3});
     if (n >= 1_000) return c.print("{d:.1}k", .{f / 1e3});
