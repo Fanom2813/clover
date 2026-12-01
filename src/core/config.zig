@@ -63,6 +63,15 @@ pub const Config = struct {
     pin_provider: []const u8 = "",
     pin_model: []const u8 = "",
     tray: bool = true,
+    /// How hard reasoning models should think: "", "low", "medium" or
+    /// "high". Empty says nothing, so the provider's own default holds.
+    effort: []const u8 = "",
+    /// What voice input uses: "" is off (the default), "system" the
+    /// platform's recognition, "online" a service, else a downloaded model.
+    speech_model: []const u8 = "",
+    /// The online service's address and model. Its key is in the store.
+    speech_url: []const u8 = "",
+    speech_online_model: []const u8 = "",
 };
 
 pub const file_name = "config.json";

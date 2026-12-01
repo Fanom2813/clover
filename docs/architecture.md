@@ -67,3 +67,12 @@ silently regenerated elsewhere.
   Servers are started without a shell; their stderr is discarded.
 - Skill file reads and scripts cannot leave the skill's folder, links included.
 - OAuth uses PKCE, a loopback listener and a `state` check.
+
+## Voice input
+
+Off by default and nothing for it is shipped. In `src/speech/`, `catalog` pins
+each download to a release and SHA-256, `download` resumes into a `.part` file,
+and `record` writes a 16 kHz WAV with AVFoundation, loaded on first use. The
+model is held by a second Clover process (`--speech-worker`) that opens
+sherpa-onnx at run time. That process ends after 30 minutes idle or when Clover
+goes, which returns all the model's memory.

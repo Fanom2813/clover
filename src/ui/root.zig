@@ -29,6 +29,9 @@ pub const Main = struct {
     compact_fresh: bool = false,
     /// Set by the host: opens the window again from the compact chat.
     open_main: ?*const fn (*App) void = null,
+    /// Set by the host: whether the main window fills the screen, where
+    /// macOS hides the traffic lights.
+    full_screen: ?*const fn () bool = null,
     /// Set by the host: ends Clover (the tray has no menu of its own).
     quit: ?*const fn (*App) void = null,
 
@@ -56,12 +59,12 @@ pub const Main = struct {
             ui.key(c, "side");
             const d = ui.div(c).row().w((sidebar.width + 1) * side).hFull().clip();
             defer d.end();
-            sidebar.view(c, app, lights);
+            sidebar.view(c, app, m.lightsRoom());
             ui.div(c).w(1).hFull().bg(c.theme.border).end();
         }
         const main = ui.div(c).column().grow().minW(0).hFull();
         defer main.end();
-        header(c, app);
+        header(c, app, m.lightsRoom());
         {
             ui.key(c, "screen");
             const screen = ui.div(c).column().wFull().grow();
@@ -74,6 +77,12 @@ pub const Main = struct {
         palette.view(c, app, &m.palette);
         // Countdowns on screen tick.
         if (app.view == .usage or app.view == .providers) c.frameIn(1);
+    }
+
+    /// As T3 Code: the room for the traffic lights goes when they do.
+    fn lightsRoom(m: *const Main) f32 {
+        const full = if (m.full_screen) |f| f() else false;
+        return if (full) 4 else lights;
     }
 
     fn page(m: *Main, c: *ui.Context) void {
@@ -142,13 +151,13 @@ fn applyTheme(c: *ui.Context, app: *App) void {
     c.theme = use;
 }
 
-fn header(c: *ui.Context, app: *App) void {
+fn header(c: *ui.Context, app: *App, room: f32) void {
     const th = c.theme;
     const bar = ui.div(c).row().wFull().h(52).px(16).gap(8).itemsCenter();
     defer bar.end();
     c.node(bar.index).style.window_drag = true;
     if (!app.sidebar_open) {
-        const gap = ui.div(c).w(lights - 16).h(1);
+        const gap = ui.div(c).w(@max(0, room - 16)).h(1);
         gap.end();
         if (widgets.iconButton(c, "sidebar.left", "Show sidebar", false)) app.sidebar_open = true;
     }

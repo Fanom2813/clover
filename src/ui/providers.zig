@@ -196,7 +196,9 @@ fn connection(c: *ui.Context, app: *App, f: *Forms, p: registry.Provider) void {
     {
         const row = ui.div(c).row().wFull().gap(8).justifyEnd().itemsCenter();
         defer row.end();
-        if (p.key_url.len > 0 and widgets.iconTextButton(c, "globe", "Get a key", .ghost)) _ = nanoui.shell.openUrl(p.key_url);
+        // The catalogue comes from other people's lists: only a web page is
+        // handed to the system to open.
+        if (std.mem.startsWith(u8, p.key_url, "https://") and widgets.iconTextButton(c, "globe", "Get a key", .ghost)) _ = nanoui.shell.openUrl(p.key_url);
         ui.spacer(c);
         if (std.mem.eql(u8, p.id, "openrouter")) {
             if (app.tasks.flow != null) {

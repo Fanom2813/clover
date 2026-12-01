@@ -18,6 +18,8 @@ pub const Request = struct {
     tools: []const Tool = &.{},
     /// Ask for token usage in the stream (not every provider accepts it).
     usage: bool = true,
+    /// `reasoning_effort`, when the user chose one.
+    effort: []const u8 = "",
 };
 
 pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
@@ -31,6 +33,7 @@ pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
         try w.objectField("stream_options");
         try w.write(.{ .include_usage = true });
     }
+    if (req.effort.len > 0) try field(&w, "reasoning_effort", req.effort);
     try w.objectField("messages");
     try w.beginArray();
     if (req.system.len > 0) try w.write(.{ .role = "system", .content = req.system });
@@ -38,7 +41,7 @@ pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
         // A failed or empty turn is not part of what the model said.
         if (m.failed) continue;
         switch (m.role) {
-            .user => try w.write(.{ .role = "user", .content = m.content }),
+            .user => try user(gpa, &w, m),
             .tool => if (answers(req.messages, i)) try w.write(.{ .role = "tool", .tool_call_id = m.call_id, .content = m.content }),
             .assistant => {
                 // Calls without every result would be refused by the API.
@@ -77,6 +80,37 @@ pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
     }
     try w.endObject();
     return out.toOwnedSlice();
+}
+
+/// A user message: text files quoted after what was typed, pictures as
+/// image parts. Without pictures the content stays a plain string, which
+/// every server takes.
+fn user(gpa: std.mem.Allocator, w: *std.json.Stringify, m: history.Message) !void {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, m.content);
+    var pictures = false;
+    for (m.files) |f| {
+        if (f.mime.len > 0) {
+            pictures = true;
+            continue;
+        }
+        try text.print(gpa, "{s}File: {s}\n```\n{s}\n```", .{ if (text.items.len > 0) "\n\n" else "", f.name, f.data });
+    }
+    if (!pictures) return w.write(.{ .role = "user", .content = text.items });
+    try w.beginObject();
+    try field(w, "role", "user");
+    try w.objectField("content");
+    try w.beginArray();
+    if (text.items.len > 0) try w.write(.{ .type = "text", .text = text.items });
+    for (m.files) |f| {
+        if (f.mime.len == 0) continue;
+        const url = try std.fmt.allocPrint(gpa, "data:{s};base64,{s}", .{ f.mime, f.data });
+        defer gpa.free(url);
+        try w.write(.{ .type = "image_url", .image_url = .{ .url = url } });
+    }
+    try w.endArray();
+    try w.endObject();
 }
 
 fn field(w: *std.json.Stringify, name: []const u8, value: anytype) !void {
@@ -323,4 +357,24 @@ test "error and model list shapes" {
     const ids = try modelIds(a, "{\"data\":[{\"id\":\"models/g\"},{\"id\":\"b\"}]}");
     try std.testing.expectEqualStrings("g", ids[0]);
     try std.testing.expectEqual(2, ids.len);
+}
+
+test "a reasoning effort is sent only when chosen" {
+    const gpa = std.testing.allocator;
+    const without = try body(gpa, .{ .model = "m", .messages = &.{} });
+    defer gpa.free(without);
+    try std.testing.expect(std.mem.indexOf(u8, without, "reasoning_effort") == null);
+    const with = try body(gpa, .{ .model = "m", .messages = &.{}, .effort = "high" });
+    defer gpa.free(with);
+    try std.testing.expect(std.mem.indexOf(u8, with, "\"reasoning_effort\":\"high\"") != null);
+}
+
+test "attached files reach the model" {
+    const gpa = std.testing.allocator;
+    const text = try body(gpa, .{ .model = "m", .messages = &.{.{ .role = .user, .content = "look", .files = &.{.{ .name = "a.txt", .data = "inside" }} }} });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"content\":\"look\\n\\nFile: a.txt\\n```\\ninside\\n```\"") != null);
+    const picture = try body(gpa, .{ .model = "m", .messages = &.{.{ .role = .user, .files = &.{.{ .name = "p.png", .mime = "image/png", .data = "QUJD" }} }} });
+    defer gpa.free(picture);
+    try std.testing.expect(std.mem.indexOf(u8, picture, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}") != null);
 }

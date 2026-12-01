@@ -22,7 +22,8 @@
 
 - MCP: resources, prompts, sampling, and OAuth for remote servers (a bearer
   token works).
-- Chat: attachments and images, editing an earlier message, chat renaming,
+- Chat: pasting a picture from the clipboard, editing an earlier
+  message, chat renaming,
   export, syntax highlighting, clickable links, several turns at once.
 - Providers whose URL needs an account id (such as Cloudflare Workers AI) are
   not in the app's list; add them with *Add your own endpoint*.
@@ -47,6 +48,25 @@
 - Answers far out of view are not built (see `performance.md`), so screen
   readers and the interface tree do not see their text until scrolled near.
   After a font or appearance change their kept height is stale until then.
+
+- Attached files (up to 5; 200 KB of text or 4 MB per picture) are stored
+  inside the chat's file and held in memory while the chat is open. They have
+  been tested against the local mock only; whether a given model accepts
+  pictures is up to the provider. The tray popover takes dropped files but has
+  no attach button.
+- Reasoning effort is sent as `reasoning_effort`; a provider that rejects it is
+  asked again without. Not tried against a real provider.
+- Drafts and a queued prompt are kept in memory and lost on quit.
+
+- **Voice input has not been run end to end**: recording, the downloaded
+  engine and both models are untested. Verified: downloads (resume, redirect,
+  checksum, and the real hosts), and the worker process's protocol and exit.
+- Voice input is macOS only and takes at most 30 s at a time. The system
+  recogniser and the online service have also not been run for real (the online
+  request is tested against a local mock). There is no separate choice for a
+  local install, though a local server with the same API can be entered as the
+  online service's address.
+  It has no microphone chooser and shows no input level.
 
 ## Upstream opportunities (nanoui)
 

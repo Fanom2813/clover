@@ -5,6 +5,12 @@ test {
     _ = @import("core/net.zig");
     _ = @import("core/config.zig");
     _ = @import("core/history.zig");
+    _ = @import("core/attach.zig");
+    _ = @import("speech/catalog.zig");
+    _ = @import("speech/worker.zig");
+    _ = @import("speech/online.zig");
+    _ = @import("speech/system.zig");
+    _ = @import("speech/download_tests.zig");
     _ = @import("core/usage.zig");
     _ = @import("core/router.zig");
     _ = @import("core/registry.zig");

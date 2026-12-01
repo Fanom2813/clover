@@ -14,6 +14,8 @@ const events = @import("chat/events.zig");
 const engine = @import("chat/engine.zig");
 const tools = @import("chat/tools.zig");
 const skills = @import("skills/skills.zig");
+const attach = @import("core/attach.zig");
+const Speech = @import("speech/speech.zig").Speech;
 const tasks = @import("tasks.zig");
 
 pub const View = enum { chat, providers, usage, mcp, skills, agents, settings };
@@ -42,6 +44,12 @@ pub const Stream = struct {
 fn replace(gpa: std.mem.Allocator, list: *std.ArrayList(u8), s: []const u8) void {
     list.clearRetainingCapacity();
     list.appendSlice(gpa, s) catch {};
+}
+
+/// From a speech thread: the interface has something to pick up.
+fn speechWake(p: *anyopaque) void {
+    const a: *App = @ptrCast(@alignCast(p));
+    a.queue.wake(a.queue.wake_ctx);
 }
 
 pub const App = struct {
@@ -76,6 +84,20 @@ pub const App = struct {
     banner: std.ArrayList(u8) = .empty,
 
     composer: ui.TextBuffer = .{},
+    /// What was typed and not sent in the chats not on screen, by chat id
+    /// ("" is a new chat). Kept until Clover quits.
+    drafts: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Sent once the answer in progress ends, to the chat being answered.
+    queued: std.ArrayList(u8) = .empty,
+    /// Files waiting to go with the next prompt, in `attach_arena`.
+    attached: std.ArrayList(attach.Attachment) = .empty,
+    attach_arena: std.heap.ArenaAllocator,
+    speech: Speech,
+    /// The online voice service's fields on the Settings screen.
+    speech_url_field: ui.TextBuffer = .{},
+    speech_model_field: ui.TextBuffer = .{},
+    speech_key_field: ui.TextBuffer = .{},
+    speech_fields_filled: bool = false,
     search: ui.TextBuffer = .{},
 
     /// Whether each provider's key is in the store, asked once.
@@ -113,6 +135,8 @@ pub const App = struct {
             .chats_arena = .init(gpa),
             .skills_arena = .init(gpa),
             .models_arena = .init(gpa),
+            .attach_arena = .init(gpa),
+            .speech = .init(gpa, io, environ, root, speechWake, a),
         };
         a.engine = .{ .gpa = gpa, .io = io, .router = &a.route, .ledger = &a.ledger, .pool = &a.pool, .queue = &a.queue };
         a.tasks.queue = &a.queue;
@@ -123,6 +147,7 @@ pub const App = struct {
     }
 
     pub fn destroy(a: *App) void {
+        a.speech.deinit();
         a.engine.deinit();
         a.tasks.wait();
         // Whatever the threads still said is dropped.
@@ -142,6 +167,18 @@ pub const App = struct {
         a.banner.deinit(a.gpa);
         if (a.conv) |*c| c.deinit();
         a.composer.deinit();
+        a.speech_url_field.deinit();
+        a.speech_model_field.deinit();
+        a.speech_key_field.deinit();
+        var drafts = a.drafts.iterator();
+        while (drafts.next()) |d| {
+            a.gpa.free(d.key_ptr.*);
+            a.gpa.free(d.value_ptr.*);
+        }
+        a.drafts.deinit(a.gpa);
+        a.queued.deinit(a.gpa);
+        a.attached.deinit(a.gpa);
+        a.attach_arena.deinit();
         a.search.deinit();
         var it = a.keys.keyIterator();
         while (it.next()) |k| a.gpa.free(k.*);
@@ -172,7 +209,36 @@ pub const App = struct {
         a.chats = history.list(a.chats_arena.allocator(), a.root) catch &.{};
     }
 
+    /// The open chat's id, "" for one not begun.
+    fn chatId(a: *const App) []const u8 {
+        return if (a.conv) |c| c.id else "";
+    }
+
+    /// Sets the composer's text aside for chat `id`, replacing what was kept.
+    fn keepDraft(a: *App, id: []const u8, text: []const u8) void {
+        if (a.drafts.fetchRemove(id)) |old| {
+            a.gpa.free(old.key);
+            a.gpa.free(old.value);
+        }
+        if (text.len == 0) return;
+        const key = a.gpa.dupe(u8, id) catch return;
+        const value = a.gpa.dupe(u8, text) catch return a.gpa.free(key);
+        a.drafts.put(a.gpa, key, value) catch {
+            a.gpa.free(key);
+            a.gpa.free(value);
+        };
+    }
+
+    /// Brings chat `id`'s draft into the composer.
+    fn takeDraft(a: *App, id: []const u8) void {
+        a.composer.set(a.drafts.get(id) orelse "");
+        a.keepDraft(id, "");
+    }
+
     pub fn newChat(a: *App) void {
+        const leaving = a.conv != null;
+        if (leaving) a.keepDraft(a.chatId(), a.composer.text());
+        defer if (leaving) a.takeDraft("");
         if (a.conv) |*c| c.deinit();
         a.conv = null;
         a.view = .chat;
@@ -185,8 +251,10 @@ pub const App = struct {
         a.shown = shown_step;
         if (a.conv) |*c| if (std.mem.eql(u8, c.id, id)) return;
         const next = history.Conversation.load(a.gpa, a.root, id) catch |e| return a.failed("Could not open the chat", e);
+        a.keepDraft(a.chatId(), a.composer.text());
         if (a.conv) |*c| c.deinit();
         a.conv = next;
+        a.takeDraft(a.chatId());
     }
 
     pub fn deleteChat(a: *App, id: []const u8) void {
@@ -198,7 +266,9 @@ pub const App = struct {
         if (a.conv) |*c| if (std.mem.eql(u8, c.id, own)) {
             c.deinit();
             a.conv = null;
+            a.takeDraft("");
         };
+        a.keepDraft(own, "");
         history.delete(a.root, own);
         a.reloadChats();
     }
@@ -340,21 +410,75 @@ pub const App = struct {
     /// Sends what is in the composer.
     pub fn send(a: *App) void {
         const typed = std.mem.trim(u8, a.composer.text(), " \t\r\n");
-        if (typed.len == 0 or a.engine.busy()) return;
-        a.sendText(typed) catch |e| return a.failed("Could not send", e);
+        if (typed.len == 0 and a.attached.items.len == 0) return;
+        if (a.engine.busy()) {
+            if (a.attached.items.len > 0) return a.setBanner("Files can be sent once the answer ends.");
+            return a.enqueue(typed);
+        }
+        a.sendText(typed, a.attached.items) catch |e| return a.failed("Could not send", e);
+        a.composer.clear();
+        a.detach(null);
+    }
+
+    pub fn attachFile(a: *App, path: []const u8) void {
+        if (a.attached.items.len == attach.max_files) return a.setBanner("A prompt takes at most 5 files.");
+        const al = a.attach_arena.allocator();
+        const file = attach.load(al, a.io, path) catch |e| {
+            var buf: [400]u8 = undefined;
+            return a.setBanner(std.fmt.bufPrint(&buf, "{s} {s}.", .{ std.fs.path.basename(path), attach.explain(e) }) catch "That file could not be attached.");
+        };
+        a.attached.append(a.gpa, file) catch return;
+    }
+
+    /// Removes one waiting file, or all of them (null).
+    pub fn detach(a: *App, index: ?usize) void {
+        if (index) |i| {
+            _ = a.attached.orderedRemove(i);
+        } else a.attached.clearRetainingCapacity();
+        if (a.attached.items.len == 0) _ = a.attach_arena.reset(.free_all);
+    }
+
+    fn enqueue(a: *App, typed: []const u8) void {
+        if (!a.liveHere()) return a.setBanner("Another chat is being answered. This stays here until it ends.");
+        if (a.queued.items.len > 0) a.queued.appendSlice(a.gpa, "\n\n") catch return;
+        a.queued.appendSlice(a.gpa, typed) catch return;
         a.composer.clear();
     }
 
-    fn sendText(a: *App, typed: []const u8) !void {
+    /// Takes the queued prompt back to where it can be edited.
+    pub fn unqueue(a: *App) void {
+        if (a.queued.items.len == 0) return;
+        const here = std.mem.eql(u8, a.chatId(), a.liveId());
+        const now = if (here) a.composer.text() else a.drafts.get(a.liveId()) orelse "";
+        const joined = if (now.len == 0) a.gpa.dupe(u8, a.queued.items) catch return else std.mem.concat(a.gpa, u8, &.{ a.queued.items, "\n\n", now }) catch return;
+        defer a.gpa.free(joined);
+        if (here) a.composer.set(joined) else a.keepDraft(a.liveId(), joined);
+        a.queued.clearRetainingCapacity();
+    }
+
+    /// After a turn: the queued prompt goes, if its chat is still open and
+    /// the turn went well; otherwise it waits in that chat's composer.
+    fn sendQueued(a: *App, ok: bool) void {
+        if (a.queued.items.len == 0) return;
+        if (!ok or !std.mem.eql(u8, a.chatId(), a.liveId())) return a.unqueue();
+        const next = a.gpa.dupe(u8, a.queued.items) catch return;
+        defer a.gpa.free(next);
+        a.queued.clearRetainingCapacity();
+        // The finished turn's thread is let go before the next one starts.
+        a.engine.join();
+        a.sendText(next, &.{}) catch |e| a.failed("Could not send", e);
+    }
+
+    fn sendText(a: *App, typed: []const u8, files_sent: []const attach.Attachment) !void {
         var arena: std.heap.ArenaAllocator = .init(a.gpa);
         defer arena.deinit();
         const al = arena.allocator();
         if (a.conv == null) {
             const id = try util.newId(a.io, al);
-            a.conv = try history.Conversation.create(a.gpa, a.root, id, history.titleFrom(typed));
+            a.conv = try history.Conversation.create(a.gpa, a.root, id, history.titleFrom(if (typed.len > 0) typed else files_sent[0].name));
         }
         const conv = &a.conv.?;
-        try conv.add(a.root, .{ .role = .user, .content = typed, .time = util.nowSec(a.io) });
+        try conv.add(a.root, .{ .role = .user, .content = typed, .files = files_sent, .time = util.nowSec(a.io) });
         a.reloadChats();
         try a.generate(al);
     }
@@ -440,10 +564,13 @@ pub const App = struct {
             .messages = conv.messages.items,
             .mcp = servers.items,
             .skills = if (use_tools) offered.items else &.{},
+            .effort = a.cfg.value.effort,
         });
     }
 
     pub fn stop(a: *App) void {
+        // Stopping means stop: nothing queued follows by itself.
+        a.unqueue();
         a.clearApproval();
         a.engine.stop();
     }
@@ -468,6 +595,27 @@ pub const App = struct {
         var other = try history.Conversation.load(a.gpa, a.root, a.liveId());
         defer other.deinit();
         try other.add(a.root, m);
+    }
+
+    /// Takes in what voice input finished. True if anything changed.
+    fn drainSpeech(a: *App) bool {
+        const running = a.speech.download_thread != null;
+        switch (a.speech.poll()) {
+            .none => return running and a.speech.download_thread == null,
+            .problem => |why| {
+                var buf: [200]u8 = undefined;
+                a.setBanner(std.fmt.bufPrint(&buf, "Voice input failed: {s}", .{why}) catch "Voice input failed.");
+            },
+            .text => |said| if (said.len == 0) a.setBanner("Nothing was heard. If macOS just asked for the microphone, try again.") else {
+                // Added to what is there, never sent by itself.
+                const typed = a.composer.text();
+                const joined = if (typed.len == 0) a.gpa.dupe(u8, said) catch return true else std.mem.concat(a.gpa, u8, &.{ typed, " ", said }) catch return true;
+                defer a.gpa.free(joined);
+                a.composer.set(joined);
+                a.composer.focus();
+            },
+        }
+        return true;
     }
 
     /// Applies what the other threads reported. True if anything changed.
@@ -505,6 +653,7 @@ pub const App = struct {
                     a.stream.clear(a.gpa);
                     a.clearApproval();
                     a.reloadChats();
+                    a.sendQueued(d.err.len == 0);
                 },
                 .task => |t| {
                     a.forgetModels();
@@ -512,6 +661,7 @@ pub const App = struct {
                 },
             }
         }
-        return batch.items.len > 0;
+        const spoke = a.drainSpeech();
+        return batch.items.len > 0 or spoke;
     }
 };

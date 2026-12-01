@@ -31,6 +31,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "nanoui", .module = nanoui.module("nanoui") }},
     });
     addAssets(b, module);
+    addSpeech(b, module, target, optimize);
     linkCore(module, os);
     const exe = b.addExecutable(.{ .name = "clover", .root_module = module });
     if (os == .windows) exe.subsystem = .windows;
@@ -51,6 +52,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "nanoui", .module = nanoui.module("nanoui") }},
         });
         addAssets(b, m);
+        addSpeech(b, m, target, optimize);
         linkCore(m, os);
         const t = b.addTest(.{ .root_module = m });
         const run_test = b.addRunArtifact(t);
@@ -62,6 +64,13 @@ pub fn build(b: *std.Build) void {
 
 fn addAssets(b: *std.Build, m: *std.Build.Module) void {
     for (fonts) |f| m.addAnonymousImport(f[0], .{ .root_source_file = b.path(b.fmt("assets/fonts/{s}.ttf", .{f[1]})) });
+}
+
+/// The types of sherpa-onnx's C API (voice input). Only its header is built
+/// in: the libraries are downloaded when asked for and opened at run time.
+fn addSpeech(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode) void {
+    const header = b.addTranslateC(.{ .root_source_file = b.path("vendor/sherpa-onnx/c-api.h"), .target = target, .optimize = optimize });
+    m.addImport("sherpa", header.createModule());
 }
 
 /// The system libraries the code below the UI calls.

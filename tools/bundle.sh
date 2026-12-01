@@ -24,6 +24,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Clover uses speech recognition only when you press the microphone button with the system's recogniser chosen.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Clover records only while you press the microphone button, to turn your speech into text on this computer.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict></plist>
 PLIST

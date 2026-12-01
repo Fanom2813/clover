@@ -3,6 +3,7 @@
 const std = @import("std");
 const files = @import("files.zig");
 const util = @import("util.zig");
+const Attachment = @import("attach.zig").Attachment;
 
 pub const Role = enum { user, assistant, tool };
 
@@ -29,6 +30,8 @@ pub const Message = struct {
     estimated: bool = false,
     failed: bool = false,
     time: i64 = 0,
+    /// User: the files put into the prompt.
+    files: []const Attachment = &.{},
 };
 
 pub const Meta = struct {

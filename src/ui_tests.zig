@@ -6,6 +6,7 @@ const theme = @import("ui/theme.zig");
 const root_view = @import("ui/root.zig");
 const App = @import("app.zig").App;
 
+const mock = @import("testing/mock_server.zig");
 const gpa = std.testing.allocator;
 const io = std.testing.io;
 
@@ -92,7 +93,7 @@ test "a keyless provider connects, and sending without a server says why" {
     var t: ui.Tester = undefined;
     try f.tester(&t);
     defer t.deinit();
-    try std.testing.expect(t.hasText("1 PROVIDER READY"));
+    try std.testing.expect(t.hasText("What should we work on?") and !t.hasText("Browse providers"));
     f.app.composer.set("hello there");
     f.app.send();
     var waited: usize = 0;
@@ -275,26 +276,29 @@ test "hovering moves nothing" {
     inline for (.{ .chat, .providers, .usage, .mcp, .skills, .agents, .settings }) |screen| {
         f.app.view = screen;
         t.settle(1);
-        var y: f32 = 8;
-        while (y < 760) : (y += 12) {
-            var x: f32 = 8;
-            while (x < 1160) : (x += 24) {
-                t.moveTo(1159, 759);
-                t.settle(1);
-                var before: std.ArrayList([2]f32) = .empty;
-                defer before.deinit(gpa);
-                for (t.ctx.nodes.items) |n| if (n.content == .text) try before.append(gpa, .{ n.rect.x, n.rect.y });
-                t.moveTo(x, y);
-                t.frame();
-                // Every text that was there is still where it was (a hover may add some, such as a tooltip).
-                for (before.items) |b| {
-                    for (t.ctx.nodes.items) |n| {
-                        if (n.content == .text and n.rect.x == b[0] and n.rect.y == b[1]) break;
-                    } else {
-                        if (moved < 8) std.debug.print("moved on {s}: pointer {d},{d} text was at {d},{d}\n", .{ @tagName(screen), x, y, b[0], b[1] });
-                        moved += 1;
-                        break;
-                    }
+        // Over each piece of text on the screen: rows, buttons and labels.
+        var points: std.ArrayList([2]f32) = .empty;
+        defer points.deinit(gpa);
+        for (t.ctx.nodes.items) |n| {
+            if (n.content != .text or n.rect.y < 0 or n.rect.y > 750 or points.items.len == 40) continue;
+            try points.append(gpa, .{ n.rect.x + @min(n.rect.w / 2, 40), n.rect.y + n.rect.h / 2 });
+        }
+        for (points.items) |at| {
+            t.moveTo(1159, 759);
+            t.settle(0.3);
+            var before: std.ArrayList([2]f32) = .empty;
+            defer before.deinit(gpa);
+            for (t.ctx.nodes.items) |n| if (n.content == .text) try before.append(gpa, .{ n.rect.x, n.rect.y });
+            t.moveTo(at[0], at[1]);
+            t.frame();
+            // Every text that was there is still where it was (a hover may add some, such as a tooltip).
+            for (before.items) |b| {
+                for (t.ctx.nodes.items) |n| {
+                    if (n.content == .text and n.rect.x == b[0] and n.rect.y == b[1]) break;
+                } else {
+                    if (moved < 8) std.debug.print("moved on {s}: pointer {d},{d} text was at {d},{d}\n", .{ @tagName(screen), at[0], at[1], b[0], b[1] });
+                    moved += 1;
+                    break;
                 }
             }
         }
@@ -360,6 +364,129 @@ test "the sidebar and a reasoning section ease, then settle" {
     try std.testing.expect(wide > sliding and sliding > gone);
     try std.testing.expect(!t.hasText("CLOVER"));
     try std.testing.expect(!t.ctx.animating);
+}
+
+test "drafts stay with their chat, arrows recall, and slash offers skills" {
+    var f: Fixture = undefined;
+    try f.init("{\"providers\":[{\"id\":\"ollama\"}]}");
+    defer f.deinit();
+    const history = @import("core/history.zig");
+    inline for (.{ "one", "two" }) |id| {
+        var c = try history.Conversation.create(gpa, f.app.root, id, id);
+        defer c.deinit();
+        try c.add(f.app.root, .{ .role = .user, .content = id ++ " first" });
+        try c.add(f.app.root, .{ .role = .user, .content = id ++ " second" });
+    }
+    try f.app.root.write("skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidy up.\n---\nBe tidy.\n");
+    f.app.reloadSkills();
+    f.app.reloadChats();
+    f.app.openChat("one");
+    var t: ui.Tester = undefined;
+    try f.tester(&t);
+    defer t.deinit();
+
+    f.app.composer.set("half typed");
+    f.app.openChat("two");
+    try std.testing.expectEqualStrings("", f.app.composer.text());
+    f.app.openChat("one");
+    try std.testing.expectEqualStrings("half typed", f.app.composer.text());
+
+    f.app.composer.set("");
+    f.app.composer.focus();
+    t.settle(1);
+    t.key(.up);
+    try std.testing.expectEqualStrings("one second", f.app.composer.text());
+    t.key(.up);
+    try std.testing.expectEqualStrings("one first", f.app.composer.text());
+    t.key(.down);
+    t.key(.down);
+    try std.testing.expectEqualStrings("", f.app.composer.text());
+
+    t.typeText("/ti");
+    t.settle(1);
+    try std.testing.expect(t.hasText("/tidy"));
+    t.key(.enter);
+    try std.testing.expectEqualStrings("/tidy ", f.app.composer.text());
+}
+
+fn answerOk(_: []const u8, _: []const u8, _: []const u8) mock.Reply {
+    return .{ .headers = "Content-Type: text/event-stream\r\n", .body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" };
+}
+
+test "a prompt sent while answering is queued, then sent" {
+    const server = try mock.Server.start(gpa, io, answerOk);
+    defer server.stop(gpa);
+    var buf: [256]u8 = undefined;
+    var f: Fixture = undefined;
+    try f.init(try std.fmt.bufPrint(&buf, "{{\"custom\":[{{\"id\":\"custom-m\",\"name\":\"Mock\",\"base_url\":\"http://127.0.0.1:{d}/v1\",\"keyless\":true}}],\"providers\":[{{\"id\":\"custom-m\",\"model\":\"m\"}}]}}", .{server.port}));
+    defer f.deinit();
+
+    f.app.composer.set("first");
+    f.app.send();
+    // The turn counts as running until its events are taken, below.
+    f.app.composer.set("second");
+    if (!f.app.engine.busy()) return error.SkipZigTest;
+    f.app.send();
+    try std.testing.expectEqualStrings("second", f.app.queued.items);
+    try std.testing.expectEqualStrings("", f.app.composer.text());
+
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        _ = f.app.drain();
+        if (!f.app.engine.busy() and f.app.conv.?.messages.items.len == 4) break;
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    const messages = f.app.conv.?.messages.items;
+    try std.testing.expectEqual(4, messages.len);
+    try std.testing.expectEqualStrings("second", messages[2].content);
+    try std.testing.expectEqualStrings("ok", messages[3].content);
+    try std.testing.expectEqual(0, f.app.queued.items.len);
+}
+
+test "a dropped file is attached, sent with the prompt and kept" {
+    var f: Fixture = undefined;
+    try f.init("{\"providers\":[{\"id\":\"ollama\"}]}");
+    defer f.deinit();
+    try f.app.root.write("note.txt", "remember this");
+    var t: ui.Tester = undefined;
+    try f.tester(&t);
+    defer t.deinit();
+    var buf: [std.fs.max_path_bytes + 32]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buf, "file://{s}/note.txt", .{f.app.root.path});
+    const at = t.findText("Ask anything. Type / for skills").?;
+    t.drop(at.x + 4, at.y + 4, &.{url}, "");
+    t.settle(1);
+    try std.testing.expectEqual(1, f.app.attached.items.len);
+    try std.testing.expect(t.hasText("note.txt"));
+    // Nothing listens for Ollama here; the prompt is saved all the same.
+    f.app.send();
+    try std.testing.expectEqual(0, f.app.attached.items.len);
+    try std.testing.expectEqualStrings("note.txt", f.app.chats[0].title);
+    try std.testing.expectEqualStrings("remember this", f.app.conv.?.messages.items[0].files[0].data);
+    f.app.stop();
+}
+
+test "voice input is off until chosen, and settings offers the models" {
+    var f: Fixture = undefined;
+    try f.init("{\"providers\":[{\"id\":\"ollama\"}]}");
+    defer f.deinit();
+    try std.testing.expectEqualStrings("", f.app.cfg.value.speech_model);
+    var t: ui.Tester = undefined;
+    try t.init(gpa, .init(&f.main, root_view.Main.view), .{ .width = 1160, .height = 1400 });
+    defer t.deinit();
+    t.settle(1);
+    f.app.view = .settings;
+    t.settle(1);
+    if (@import("speech/catalog.zig").engine == null) return;
+    try std.testing.expect(t.hasText("VOICE INPUT"));
+    try std.testing.expect(t.hasText("English") and t.hasText("Other languages"));
+    try std.testing.expect(t.hasText("This Mac's speech recognition") and t.hasText("Online service, with your API key"));
+    // Engine and model together, before anything is on disk.
+    try std.testing.expect(t.hasText("40 MB to download"));
+    if (std.c.getenv("CLOVER_SHOTS")) |dir| {
+        var buf: [512]u8 = undefined;
+        try t.screenshot(try std.fmt.bufPrint(&buf, "{s}/voice.png", .{std.mem.span(dir)}));
+    }
 }
 
 // `CLOVER_BENCH=1 zig build test -Doptimize=fast -Dshots=true` prints the

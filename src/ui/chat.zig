@@ -38,8 +38,6 @@ fn empty(c: *ui.Context, app: *App) void {
         defer hint.end();
         ui.text(c, "Connect a provider to start. Many have free tiers, and some need no key.", .{ .size = 13, .color = th.muted, .wrap = true });
         if (widgets.iconTextButton(c, "network", "Browse providers", .primary)) app.view = .providers;
-    } else {
-        ui.text(c, c.print("{d} PROVIDER{s} READY", .{ n, if (n == 1) "" else "S" }), .{ .size = 11, .family = theme.pixel, .color = th.muted });
     }
     const wrap = ui.div(c).column().wFull().maxW(column_width).gap(8);
     defer wrap.end();
@@ -84,7 +82,14 @@ fn message(c: *ui.Context, app: *App, m: history.Message, last: bool) void {
             if (last) anim.enter(c, row, 10);
             const bubble = ui.div(c).column().maxW(column_width * 0.8).px(16).py(10).rounded(18).bg(x.message);
             defer bubble.end();
-            ui.text(c, m.content, .{ .size = 14, .wrap = true, .line_height = 21 });
+            if (m.content.len > 0) ui.text(c, m.content, .{ .size = 14, .wrap = true, .line_height = 21 });
+            for (m.files, 0..) |f, j| {
+                ui.keyInt(c, j);
+                const chip = ui.div(c).row().gap(6).itemsCenter().pt(4);
+                defer chip.end();
+                ui.icon(c, if (f.mime.len > 0) "photo" else "doc", .{ .size = 12, .color = th.muted });
+                ui.text(c, f.name, .{ .size = 12, .family = theme.mono, .color = th.muted });
+            }
         },
         .tool => toolRow(c, m),
         .assistant => {

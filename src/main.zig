@@ -6,6 +6,7 @@ const paths = @import("core/paths.zig");
 const theme = @import("ui/theme.zig");
 const root_view = @import("ui/root.zig");
 const App = @import("app.zig").App;
+const speech_worker = @import("speech/worker.zig");
 
 /// Zig reserves an alternative signal stack in every thread, for printing a
 /// trace after a stack overflow. A stripped release has no names to print, so
@@ -107,11 +108,18 @@ fn onTray(_: *anyopaque, tray: *nanoui.Tray) void {
     host.app.composer.focus();
 }
 
+fn fullScreen() bool {
+    return if (host.window) |w| w.isFullScreen() else false;
+}
+
 fn quit(_: *App) void {
     host.ui_app.quit();
 }
 
 pub fn main(init: std.process.Init) !void {
+    // Run again by voice input to hold the speech model: no windows.
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and std.mem.eql(u8, args[1], speech_worker.flag)) return speech_worker.main(init.gpa, init.io, args[2..]);
     const dir = try paths.dataDir(init.arena.allocator(), init.environ_map);
     const app = try App.create(init.gpa, init.io, init.environ_map, dir);
     theme.registerFonts();
@@ -121,7 +129,7 @@ pub fn main(init: std.process.Init) !void {
         .quit_on_last_window_closed = !use_tray,
         .on_reopen = onReopen,
     });
-    host = .{ .ui_app = ui_app, .app = app, .view = .{ .app = app, .open_main = openMain, .quit = quit } };
+    host = .{ .ui_app = ui_app, .app = app, .view = .{ .app = app, .open_main = openMain, .quit = quit, .full_screen = fullScreen } };
     app.queue.wake = wake;
     app.redraw = redraw;
     defer {

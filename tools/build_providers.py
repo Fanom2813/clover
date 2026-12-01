@@ -271,7 +271,8 @@ def read_mrlupien(base, db):
         source(e, "mrlupien", date, page)
         tier(e, "mrlupien", "permanent")
         limit(e, "mrlupien", lim)
-        e["key_url"] = e["key_url"] or key
+        if key.startswith("https://"):
+            e["key_url"] = e["key_url"] or key
 
 
 def consensus(tiers):

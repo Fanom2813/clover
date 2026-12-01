@@ -9,5 +9,5 @@
             .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "data", "LICENSE" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "assets", "data", "LICENSE" },
 }

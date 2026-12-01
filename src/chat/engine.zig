@@ -32,6 +32,7 @@ pub const Job = struct {
     messages: []const history.Message,
     mcp: []const config.McpServer = &.{},
     skills: []const skills.Skill = &.{},
+    effort: []const u8 = "",
 };
 
 pub const Decision = enum(u8) { pending, once, always, deny };
@@ -252,6 +253,7 @@ pub const Engine = struct {
 
         var want_usage = true;
         var with_tools = offered.len > 0;
+        var effort = job.effort;
         e.queue.push(.{ .started = .{ .provider = endpoint.name, .model = c.model } });
         while (true) {
             var s: Stream = .{
@@ -264,7 +266,7 @@ pub const Engine = struct {
                 s.parser.deinit(e.gpa);
                 s.raw.deinit(e.gpa);
             }
-            const body = try openai.body(e.gpa, .{ .model = c.model, .system = job.system, .messages = messages, .tools = if (with_tools) offered else &.{}, .usage = want_usage });
+            const body = try openai.body(e.gpa, .{ .model = c.model, .system = job.system, .messages = messages, .tools = if (with_tools) offered else &.{}, .usage = want_usage, .effort = effort });
             defer e.gpa.free(body);
             const result = net.stream(e.gpa, .{ .method = "POST", .url = url, .headers = headers.items, .body = body, .cancel = &e.cancel }, .{ .ctx = &s, .header = Stream.header, .data = Stream.data });
             if (s.seen.any) e.ledger.setQuota(s.seen.quota) catch {};
@@ -277,6 +279,11 @@ pub const Engine = struct {
                     if (status == 400 or status == 422) {
                         if (want_usage and std.mem.indexOf(u8, why, "stream_options") != null) {
                             want_usage = false;
+                            continue;
+                        }
+                        if (effort.len > 0 and std.ascii.findIgnoreCase(why, "reasoning") != null) {
+                            effort = "";
+                            e.notice("{s} does not take a reasoning effort for {s}; answering without it.", .{ endpoint.name, c.model });
                             continue;
                         }
                         if (with_tools and std.ascii.findIgnoreCase(why, "tool") != null) {
