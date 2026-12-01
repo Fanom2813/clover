@@ -36,6 +36,7 @@ pub const Main = struct {
     quit: ?*const fn (*App) void = null,
 
     pub fn deinit(m: *Main) void {
+        @import("markdown.zig").resetParsed();
         m.forms.deinit(m.app.gpa);
         m.palette.query.deinit();
     }

@@ -44,6 +44,16 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run Clover").dependOn(&run.step);
 
+    const bench = b.addExecutable(.{ .name = "clover-bench", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    const run_bench = b.addRunArtifact(bench);
+    run_bench.has_side_effects = true;
+    b.step("bench", "Run isolated streaming timing and allocation benchmarks").dependOn(&run_bench.step);
+
     const test_step = b.step("test", "Run all tests");
     const shots = b.option(bool, "shots", "Rerun tests so CLOVER_SHOTS pictures are written") orelse false;
     for ([_][]const u8{ "src/tests.zig", "src/ui_tests.zig", "src/agent_tests.zig" }) |root| {
@@ -118,11 +128,11 @@ fn addMath(b: *std.Build, m: *std.Build.Module, ratex: std.Build.LazyPath) void 
 }
 
 const math_fonts = [_][]const u8{
-    "AMS-Regular",       "Caligraphic-Bold",  "Caligraphic-Regular", "Fraktur-Bold",
-    "Fraktur-Regular",   "Main-Bold",         "Main-BoldItalic",     "Main-Italic",
-    "Main-Regular",      "Math-BoldItalic",   "Math-Italic",         "SansSerif-Bold",
-    "SansSerif-Italic",  "SansSerif-Regular", "Script-Regular",      "Size1-Regular",
-    "Size2-Regular",     "Size3-Regular",     "Size4-Regular",       "Typewriter-Regular",
+    "AMS-Regular",      "Caligraphic-Bold",  "Caligraphic-Regular", "Fraktur-Bold",
+    "Fraktur-Regular",  "Main-Bold",         "Main-BoldItalic",     "Main-Italic",
+    "Main-Regular",     "Math-BoldItalic",   "Math-Italic",         "SansSerif-Bold",
+    "SansSerif-Italic", "SansSerif-Regular", "Script-Regular",      "Size1-Regular",
+    "Size2-Regular",    "Size3-Regular",     "Size4-Regular",       "Typewriter-Regular",
 };
 
 /// The system libraries the code below the UI calls.

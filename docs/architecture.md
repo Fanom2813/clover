@@ -149,3 +149,22 @@ and `record` writes a 16 kHz WAV with AVFoundation, loaded on first use. The
 model is held by a second Clover process (`--speech-worker`) that opens
 sherpa-onnx at run time. That process ends after 30 minutes idle or when Clover
 goes, which returns all the model's memory.
+
+### Streaming/persistence review, 2026-12-01
+
+libcurl handles are exclusively checked out of a four-slot idle pool and reset
+before return, retaining connection caches without retaining request options.
+The UI event queue coalesces adjacent deltas, recycles batch storage and exposes
+resource failures. Markdown caches verify source/window identity and retain
+completed-piece references per view. Conversation truncation builds a fresh
+arena and commits it only after writing the retained history. Chat metadata
+updates use reusable in-memory rows instead of rescanning the history directory
+on each turn. Resource limits, durability tradeoffs and rejected experiments
+are recorded in `docs/performance.md`.
+
+
+Streaming answer buffers grow using the parent allocator so replaced buffers
+can be reclaimed; final records remain arena-owned. Scratch JSON allocations
+are reused per event. `zig build bench` isolates this path and counts allocation
+operations/bytes without UI or providers. The separate Metal experiment remains
+a development tool and does not modify nanoui or application packaging.

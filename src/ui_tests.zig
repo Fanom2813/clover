@@ -552,7 +552,7 @@ test "benchmarks when asked" {
     const chunk = "{\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"word \"},\"finish_reason\":null}]}";
     start = now.us();
     for (0..100_000) |_| _ = try a.event(chunk);
-    std.debug.print("stream parse: {d:.2} us per chunk; 100k chunks hold {d} KiB for {d} KiB of text, scratch {d} KiB\n", .{ (now.us() - start) / 100_000, a.arena.queryCapacity() / 1024, a.content.items.len / 1024, a.scratch.queryCapacity() / 1024 });
+    std.debug.print("stream parse: {d:.2} us per chunk; 100k chunks hold {d} KiB for {d} KiB of text, scratch {d} KiB\n", .{ (now.us() - start) / 100_000, a.retainedBytes() / 1024, a.content.items.len / 1024, a.scratch.queryCapacity() / 1024 });
 
     start = now.us();
     var matched: usize = 0;

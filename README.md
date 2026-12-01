@@ -14,6 +14,7 @@ zig build run                   # debug build
 zig build -Doptimize=small      # release build, zig-out/bin/clover
 sh tools/bundle.sh              # macOS: zig-out/Clover.app
 zig build test                  # unit, integration and interface tests
+zig build bench -Doptimize=small # isolated stream timing and allocation benchmark
 ```
 
 Cross-compile with `-Dtarget=x86_64-linux-gnu`, `-Dtarget=x86_64-windows-gnu`

@@ -35,10 +35,63 @@ var cut_pieces = true;
 
 /// The top blocks of `source`, parsed piece by piece: while an answer arrives
 /// the finished pieces are kept, and only the last is parsed again.
+const Part = struct { end: usize, key: u64 };
+const Document = struct {
+    window: *ui.Context,
+    id: u64,
+    frame: u64,
+    source: std.ArrayList(u8) = .empty,
+    parts: std.ArrayList(Part) = .empty,
+};
+var documents: std.AutoHashMapUnmanaged(u64, Document) = .empty;
+
 fn topBlocks(c: *ui.Context, source: []const u8) ![]const *md.Node {
+    if (!keep_parsed) {
+        var nodes: std.ArrayList(*md.Node) = .empty;
+        var pieces: Pieces = .{ .rest = source, .whole = !cut_pieces or !cuttable(source) };
+        while (pieces.next()) |piece| try nodes.appendSlice(c.alloc(), (try parsedOf(c, piece)).children.items);
+        return nodes.items;
+    }
+    sweep(c);
+    const id = c.childId("markdown-pieces");
+    var key = std.hash.Wyhash.hash(@intFromPtr(c), std.mem.asBytes(&id));
+    while (documents.getPtr(key)) |d| {
+        if (d.window == c and d.id == id) break;
+        key +%= 1;
+    }
+    const entry = try documents.getOrPut(gpa, key);
+    if (!entry.found_existing) entry.value_ptr.* = .{ .window = c, .id = id, .frame = c.frame };
+    const d = entry.value_ptr;
+    d.frame = c.frame;
+    const same = std.mem.eql(u8, d.source.items, source);
+    const extends = !same and source.len >= d.source.items.len and std.mem.startsWith(u8, source, d.source.items);
+    if (!same) {
+        if (!extends or !cut_pieces or !cuttable(source)) d.parts.clearRetainingCapacity() else if (d.parts.items.len > 0) d.parts.items.len -= 1; // Only the unfinished tail changes.
+        if (extends) {
+            try d.source.appendSlice(gpa, source[d.source.items.len..]);
+        } else {
+            d.source.clearRetainingCapacity();
+            try d.source.appendSlice(gpa, source);
+        }
+    }
     var nodes: std.ArrayList(*md.Node) = .empty;
-    var pieces: Pieces = .{ .rest = source, .whole = !cut_pieces or !cuttable(source) };
-    while (pieces.next()) |piece| try nodes.appendSlice(c.alloc(), (try parsedOf(c, piece)).children.items);
+    var at: usize = 0;
+    var valid: usize = 0;
+    for (d.parts.items) |part| {
+        const kept = parsed.getPtr(part.key) orelse break;
+        kept.frame = c.frame;
+        try nodes.appendSlice(c.alloc(), kept.root.children.items);
+        at = part.end;
+        valid += 1;
+    }
+    d.parts.items.len = valid;
+    var pieces: Pieces = .{ .rest = source[at..], .whole = !cut_pieces or !cuttable(source) };
+    while (pieces.next()) |piece| {
+        const root = try parsedOf(c, piece);
+        try nodes.appendSlice(c.alloc(), root.children.items);
+        at += piece.len;
+        try d.parts.append(gpa, .{ .end = at, .key = parsedKey(c, piece) });
+    }
     return nodes.items;
 }
 
@@ -104,25 +157,34 @@ const gpa = std.heap.c_allocator;
 /// Off switches the keeping, to measure what it saves.
 var keep_parsed = true;
 
-const Parsed = struct { arena: std.heap.ArenaAllocator, root: *md.Node, window: *const ui.Context, frame: u64 };
+const Parsed = struct { arena: std.heap.ArenaAllocator, root: *md.Node, source: []const u8, window: *const ui.Context, frame: u64 };
 
 var parsed: std.AutoHashMapUnmanaged(u64, Parsed) = .empty;
 var swept: struct { window: ?*const ui.Context = null, frame: u64 = 0 } = .{};
 
+fn parsedKey(c: *ui.Context, source: []const u8) u64 {
+    var key = std.hash.Wyhash.hash(@intFromPtr(c), source);
+    while (parsed.getPtr(key)) |kept| {
+        if (kept.window == c and std.mem.eql(u8, kept.source, source)) return key;
+        key +%= 1;
+    }
+    return key;
+}
+
 fn parsedOf(c: *ui.Context, source: []const u8) !*const md.Node {
     if (!keep_parsed) return md.parse(c.alloc(), source);
     sweep(c);
-    const key = std.hash.Wyhash.hash(source.len, source);
+    const key = parsedKey(c, source);
     if (parsed.getPtr(key)) |kept| {
-        kept.window = c;
         kept.frame = c.frame;
         return kept.root;
     }
-    const fresh = try md.parse(c.alloc(), source);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
+    const owned = try arena.allocator().dupe(u8, source);
+    const fresh = try md.parse(c.alloc(), source);
     const root = try copy(arena.allocator(), fresh);
-    try parsed.put(gpa, key, .{ .arena = arena, .root = root, .window = c, .frame = c.frame });
+    try parsed.put(gpa, key, .{ .arena = arena, .root = root, .source = owned, .window = c, .frame = c.frame });
     // The arena moved into the map with its allocations.
     return root;
 }
@@ -150,6 +212,18 @@ fn copy(a: std.mem.Allocator, from: *const md.Node) error{OutOfMemory}!*md.Node 
 fn sweep(c: *const ui.Context) void {
     if (swept.window == c and swept.frame == c.frame) return;
     swept = .{ .window = c, .frame = c.frame };
+    var old_documents: std.ArrayList(u64) = .empty;
+    defer old_documents.deinit(gpa);
+    var docs = documents.iterator();
+    while (docs.next()) |entry| {
+        const d = entry.value_ptr;
+        if (d.window == c and d.frame + 1 < c.frame) old_documents.append(gpa, entry.key_ptr.*) catch break;
+    }
+    for (old_documents.items) |key| {
+        var d = documents.fetchRemove(key).?.value;
+        d.source.deinit(gpa);
+        d.parts.deinit(gpa);
+    }
     var stale: [64]u64 = undefined;
     while (true) {
         var n: usize = 0;
@@ -168,7 +242,13 @@ fn sweep(c: *const ui.Context) void {
     }
 }
 
-fn resetParsed() void {
+pub fn resetParsed() void {
+    var docs = documents.valueIterator();
+    while (docs.next()) |d| {
+        d.source.deinit(gpa);
+        d.parts.deinit(gpa);
+    }
+    documents.clearAndFree(gpa);
     var it = parsed.valueIterator();
     while (it.next()) |e| e.arena.deinit();
     parsed.clearAndFree(gpa);
@@ -696,34 +776,34 @@ test "markdown benchmarks when asked" {
     const whole = try repeated(std.testing.allocator, bench_text ++ bench_math, 24);
     defer std.testing.allocator.free(whole);
     for ([_]bool{ false, true }) |cut| {
-    cut_pieces = cut;
-    resetParsed();
-    var shown: []const u8 = "";
-    var t: ui.Tester = undefined;
-    try t.init(std.testing.allocator, .init(&shown, benchView), .{ .width = 760, .height = 800 });
-    defer t.deinit();
-    var at: usize = 0;
-    var quarter: usize = 0;
-    var spent: f64 = 0;
-    var frames: usize = 0;
-    var worst: f64 = 0;
-    while (at < whole.len) {
-        at = @min(at + 40, whole.len);
-        shown = whole[0..at];
-        const start = microseconds();
-        t.frame();
-        const took = microseconds() - start;
-        spent += took;
-        worst = @max(worst, took);
-        frames += 1;
-        if (at * 4 >= whole.len * (quarter + 1)) {
-            std.debug.print("BENCH stream cut={} to {d} B: mean {d:.0} us, worst {d:.0} us per frame\n", .{ cut, at, spent / @as(f64, @floatFromInt(frames)), worst });
-            quarter += 1;
-            spent = 0;
-            frames = 0;
-            worst = 0;
+        cut_pieces = cut;
+        resetParsed();
+        var shown: []const u8 = "";
+        var t: ui.Tester = undefined;
+        try t.init(std.testing.allocator, .init(&shown, benchView), .{ .width = 760, .height = 800 });
+        defer t.deinit();
+        var at: usize = 0;
+        var quarter: usize = 0;
+        var spent: f64 = 0;
+        var frames: usize = 0;
+        var worst: f64 = 0;
+        while (at < whole.len) {
+            at = @min(at + 40, whole.len);
+            shown = whole[0..at];
+            const start = microseconds();
+            t.frame();
+            const took = microseconds() - start;
+            spent += took;
+            worst = @max(worst, took);
+            frames += 1;
+            if (at * 4 >= whole.len * (quarter + 1)) {
+                std.debug.print("BENCH stream cut={} to {d} B: mean {d:.0} us, worst {d:.0} us per frame\n", .{ cut, at, spent / @as(f64, @floatFromInt(frames)), worst });
+                quarter += 1;
+                spent = 0;
+                frames = 0;
+                worst = 0;
+            }
         }
-    }
     }
     cut_pieces = true;
 }
@@ -732,4 +812,28 @@ fn repeated(a: std.mem.Allocator, s: []const u8, n: usize) ![]u8 {
     const out = try a.alloc(u8, s.len * n);
     for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
     return out;
+}
+
+test "parsed cache checks source identity and isolates windows" {
+    theme.registerFonts();
+    resetParsed();
+    defer resetParsed();
+    var unused: u8 = 0;
+    var one: ui.Tester = undefined;
+    try one.init(std.testing.allocator, .init(&unused, sampleView), .{ .width = 500, .height = 400 });
+    defer one.deinit();
+    var two: ui.Tester = undefined;
+    try two.init(std.testing.allocator, .init(&unused, sampleView), .{ .width = 500, .height = 400 });
+    defer two.deinit();
+    const first = try parsedOf(&one.ctx, "first");
+    const first_key = parsedKey(&one.ctx, "first");
+    const occupied = parsed.fetchRemove(first_key).?.value;
+    const collision = parsedKey(&one.ctx, "second");
+    try parsed.put(gpa, collision, occupied);
+    const second = try parsedOf(&one.ctx, "second");
+    try std.testing.expect(first != second);
+    try std.testing.expectEqualStrings("second", second.children.items[0].text.items);
+    const other_window = try parsedOf(&two.ctx, "second");
+    try std.testing.expect(other_window != second);
+    try std.testing.expectEqual(second, try parsedOf(&one.ctx, "second"));
 }

@@ -174,6 +174,26 @@ Not verified
 - Choice of GPU: on a dual-GPU Mac the default wakes the discrete GPU, whose
   first command queue once took 720 ms. Always using the integrated one started
   about 3× faster but cost memory and frame-time tail (see `performance.md`).
-- Compile the Metal library ahead of time instead of from source at launch.
+- Precompiled Metal shaders: isolated warm library/pipeline timing improved by
+  about 1.7 ms; not integrated. A controlled cold whole-app comparison remains
+  necessary before patching the renderer (see `performance.md`).
 - Make WebKit linking optional, so apps need not remove it themselves.
 - A 512 KB zero-filled thread-local block is reserved per thread.
+
+## Streaming review follow-up (2026-12-01)
+
+Streaming now has explicit event, response and queue resource limits; exceeding
+one reports a failure rather than permitting indefinite growth. See
+`docs/performance.md` for values and ownership details. HTTP connection reuse is
+verified against a loopback keep-alive server, not authenticated providers.
+Persistence now syncs files and containing directories on macOS, but power-loss
+fault injection and drive-cache guarantees remain unverified. The compact
+Markdown tree copy remains intentional after direct parsing increased retained
+memory in the benchmark.
+
+Malformed provider JSON is a recoverable request failure, not a panic. The
+worker catches it and reports an invalid-response message; partial text is
+retained as an incomplete answer. An integration regression sends malformed
+streams before and after text, then verifies a valid turn succeeds using the
+same engine. This verifies that error path, not immunity from unrelated native
+crashes or memory-safety bugs.

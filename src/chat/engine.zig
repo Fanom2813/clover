@@ -312,6 +312,7 @@ pub const Engine = struct {
         }
 
         fn event(s: *Stream, text: []const u8) anyerror!void {
+            if (s.e.queue.failed.load(.acquire)) return error.EventQueueFull;
             const piece = try s.answer.event(text);
             if (piece.reasoning.len > 0) s.e.queue.push(.{ .reasoning = piece.reasoning });
             if (piece.content.len > 0) s.e.queue.push(.{ .content = piece.content });
@@ -388,8 +389,10 @@ pub const Engine = struct {
                     failure = .{ .kind = .transient, .why = if (x == error.ProviderError) redact(a, s.answer.err, key) else describe(x) };
                 } else {
                     // A server that ignored `stream` answers in one piece.
-                    if (!s.event_stream and s.raw.items.len > 0) _ = Stream.event(&s, s.raw.items) catch {};
-                    if (s.answer.empty()) failure = .{ .kind = .transient, .why = "the answer was empty" };
+                    if (!s.event_stream and s.raw.items.len > 0) _ = Stream.event(&s, s.raw.items) catch |x| {
+                        failure = .{ .kind = .request, .why = describe(x) };
+                    };
+                    if (failure == null and s.answer.empty()) failure = .{ .kind = .transient, .why = "the answer was empty" };
                 }
             } else |x| switch (x) {
                 error.Cancelled => {},
@@ -721,7 +724,11 @@ pub fn describe(e: anyerror) []const u8 {
         error.ServerRefused => "the server refused the request",
         error.SecretStoreUnavailable => "the system credential store is unavailable",
         error.SecretStoreFailed => "the system credential store refused",
+        error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken, error.InvalidCharacter, error.InvalidNumber, error.Overflow, error.MissingField, error.DuplicateField, error.UnknownField, error.LengthMismatch => "the provider sent an invalid response; try again or choose another provider",
         error.OutOfMemory => "out of memory",
+        error.EventQueueFull => "the event queue exceeded its memory limit",
+        error.ResponseTooLarge => "the response exceeded the 16 MiB streaming limit",
+        error.EventTooLarge => "a response event exceeded the 4 MiB limit",
         else => @errorName(e),
     };
 }

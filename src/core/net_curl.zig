@@ -12,6 +12,7 @@ const Api = struct {
     easy_setopt: *const fn (*Easy, c_int, ...) callconv(.c) c_int,
     easy_perform: *const fn (*Easy) callconv(.c) c_int,
     easy_getinfo: *const fn (*Easy, c_int, ...) callconv(.c) c_int,
+    easy_reset: *const fn (*Easy) callconv(.c) void,
     easy_cleanup: *const fn (*Easy) callconv(.c) void,
     slist_append: *const fn (?*SList, [*:0]const u8) callconv(.c) ?*SList,
     slist_free_all: *const fn (?*SList) callconv(.c) void,
@@ -49,6 +50,21 @@ fn load() ?*const Api {
     }
     state.store(3, .release);
     return null;
+}
+
+// Exclusive checkout: libcurl handles can move between threads, never run
+// concurrently. Reset clears request pointers while preserving connections.
+var idle_handles = [4]std.atomic.Value(?*Easy){ .init(null), .init(null), .init(null), .init(null) };
+
+fn acquire(a: *const Api) ?*Easy {
+    for (&idle_handles) |*slot| if (slot.swap(null, .acq_rel)) |h| return h;
+    return a.easy_init();
+}
+
+fn release(a: *const Api, h: *Easy) void {
+    a.easy_reset(h);
+    for (&idle_handles) |*slot| if (slot.cmpxchgStrong(null, h, .acq_rel, .acquire) == null) return;
+    a.easy_cleanup(h);
 }
 
 const opt = struct {
@@ -118,8 +134,8 @@ fn onProgress(user: *anyopaque, _: i64, _: i64, _: i64, _: i64) callconv(.c) c_i
 
 pub fn stream(gpa: std.mem.Allocator, req: net.Request, sink: net.Sink) net.Error!u16 {
     const a = load() orelse return error.NoHttpClient;
-    const easy = a.easy_init() orelse return error.OutOfMemory;
-    defer a.easy_cleanup(easy);
+    const easy = acquire(a) orelse return error.OutOfMemory;
+    defer release(a, easy);
     var s: State = .{ .a = a, .easy = easy, .sink = sink, .cancel = req.cancel };
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -164,4 +180,13 @@ pub fn stream(gpa: std.mem.Allocator, req: net.Request, sink: net.Sink) net.Erro
     // A sink that has seen enough stops the transfer: not an error.
     if (rc == 0 or s.stopped) return code;
     return error.Network;
+}
+
+test "idle curl handles are reused with request state reset" {
+    const a = load() orelse return error.SkipZigTest;
+    const first = acquire(a) orelse return error.OutOfMemory;
+    release(a, first);
+    const second = acquire(a) orelse return error.OutOfMemory;
+    defer release(a, second);
+    try std.testing.expect(first == second);
 }

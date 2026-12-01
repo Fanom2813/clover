@@ -98,28 +98,37 @@ pub const Conversation = struct {
         const gpa = c.arena.child_allocator;
         const line = try util.toJson(gpa, m);
         defer gpa.free(line);
-        const copy = try util.fromJson(Message, a, line);
-        try c.messages.append(a, copy);
+        const copy = try @import("../chat/events.zig").dupe(a, m);
+        try c.messages.ensureUnusedCapacity(a, 1);
         var buf: [128]u8 = undefined;
         try root.appendLine(try pathOf(&buf, c.id), line);
+        c.messages.appendAssumeCapacity(copy);
     }
 
     /// Rewrites the file, after messages were removed.
     pub fn truncate(c: *Conversation, root: files.Root, keep: usize) !void {
-        c.messages.shrinkRetainingCapacity(@min(keep, c.messages.items.len));
+        var fresh: Conversation = .{ .arena = .init(c.arena.child_allocator), .id = "", .title = "" };
+        errdefer fresh.deinit();
+        const al = fresh.arena.allocator();
+        fresh.id = try al.dupe(u8, c.id);
+        fresh.title = try al.dupe(u8, c.title);
+        for (c.messages.items[0..@min(keep, c.messages.items.len)]) |m|
+            try fresh.messages.append(al, try @import("../chat/events.zig").dupe(al, m));
         const gpa = c.arena.child_allocator;
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);
         const header = try util.toJson(gpa, Header{ .title = c.title, .created = util.nowSec(root.io) });
         defer gpa.free(header);
         try out.print(gpa, "{s}\n", .{header});
-        for (c.messages.items) |m| {
+        for (fresh.messages.items) |m| {
             const line = try util.toJson(gpa, m);
             defer gpa.free(line);
             try out.print(gpa, "{s}\n", .{line});
         }
         var buf: [128]u8 = undefined;
         try root.write(try pathOf(&buf, c.id), out.items);
+        c.deinit();
+        c.* = fresh;
     }
 };
 
@@ -196,4 +205,28 @@ test "a conversation survives reload, truncation and a torn line" {
     try std.testing.expectEqual(1, all.len);
     try std.testing.expectEqualStrings("Hello", all[0].title);
     try std.testing.expectError(error.BadId, Conversation.load(gpa, root, "../config"));
+}
+
+test "truncation reclaims discarded answers and failed writes preserve memory" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root: files.Root = .{ .io = std.testing.io, .dir = tmp.dir, .path = "" };
+    var c = try Conversation.create(gpa, root, "reclaim", "Test");
+    defer c.deinit();
+    try c.add(root, .{ .role = .user, .content = "keep" });
+    const large = try gpa.alloc(u8, 256 << 10);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    try c.add(root, .{ .role = .assistant, .content = large });
+    const before = c.arena.queryCapacity();
+    try c.truncate(root, 1);
+    try std.testing.expect(c.arena.queryCapacity() < before / 2);
+    const saved_id = c.id;
+    c.id = "../invalid";
+    try std.testing.expectError(error.BadId, c.add(root, .{ .role = .assistant, .content = "not saved" }));
+    try std.testing.expectEqual(1, c.messages.items.len);
+    try std.testing.expectError(error.BadId, c.truncate(root, 0));
+    try std.testing.expectEqual(1, c.messages.items.len);
+    c.id = saved_id;
 }

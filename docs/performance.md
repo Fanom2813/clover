@@ -153,11 +153,159 @@ not measured.
 
 ## Open
 
-Startup is the largest remaining cost. Not yet tried: a precompiled Metal
-library, and profiling GPU frame time and memory while scrolling in the real
-window.
+Startup is the largest remaining cost. A precompiled Metal library has now
+been measured in an isolated experiment (below), but not integrated or tested
+against whole-app startup. Profiling GPU frame time and memory while scrolling
+in the real window remains open.
 
 ## Coding tools
 
 Coding tools (2026-12-01, macOS x86_64, `-Doptimize=small`): the binary grew
 4,652,177 → 4,685,025 bytes (+32 KB). Memory and speed were not measured.
+
+## Streaming and persistence review (2026-12-01)
+
+The review preserves Zig/nanoui and the existing provider architecture.
+
+- HTTP uses a pool of at most four idle libcurl easy handles. Handles are
+  exclusively checked out, then reset before reuse; reset clears request state
+  while retaining connections. A loopback integration test checks that two
+  requests use one TCP connection and that POST/auth state does not leak into
+  the next GET. Provider-side latency and idle-memory effects are not measured.
+- Markdown tracks completed pieces per view/window. Unchanged pieces reuse
+  their cache references; changed answers revisit their tail. Source comparisons
+  still cost O(answer bytes), but repeated splitting and hashing of completed
+  pieces are avoided. Cache hits verify source equality and window ownership.
+- Parsing directly into persistent cache arenas was implemented and rejected:
+  the math-x32 fixture retained 93,858 bytes versus 23,510 for the original
+  compact tree. The compact tree copy stays deliberately. Source verification
+  and document bookkeeping add memory of their own.
+- Stream events coalesce adjacent text, recycle queue arrays and report
+  allocation/limit failures. The producer queue stops accepting work at 4,096
+  entries or 32 MiB of tracked arena capacity (a growth allocation may cross
+  that threshold); an in-flight UI batch is separate. SSE lines/events are
+  checked against 4 MiB before appending. An answer accepts at most 16 MiB of
+  event payload bytes, including JSON overhead. These are explicit resource
+  limits, not provider context-window claims.
+- Malformed JSON is an error rather than silently omitted text. UI append
+  failures stop the turn and report the error.
+- Truncation constructs a fresh arena, writes the retained history, then swaps
+  ownership. A regression test discards a 256 KiB answer and verifies that arena
+  capacity drops by more than half. Failed pre-commit writes preserve the
+  in-memory message list. Message copies no longer parse their serialized JSON.
+- Atomic replacement uses unique, exclusively created temporary files, syncs
+  their contents, renames, then syncs the containing directory on macOS.
+  Completed-message appends take an advisory exclusive lock and sync too.
+  This deliberately trades some write latency for persistence. Power-loss
+  behavior is not fault-injection tested; this does not claim F_FULLFSYNC drive
+  cache guarantees. A failure after rename can report an error even though the
+  replacement is already visible.
+- Chat metadata is scanned at startup/reconciliation. New messages update the
+  cached row; creation/deletion update reusable row storage without rescanning
+  every chat. Plain user messages serialize directly without a temporary copy.
+
+Validation results and timing comparisons follow below. Tests are macOS only;
+benchmark numbers are headless CPU measurements, not GPU or real-provider
+latency measurements.
+
+### Verification results
+
+Original source was tested before edits, then reconstructed in a separate
+`/tmp/clover-before-*` snapshot for a recorded baseline. Commands:
+
+```
+zig build test
+zig build test -Dshots=true --summary all
+zig build test -Doptimize=small -Dshots=true --summary all
+CLOVER_BENCH=1 zig build test -Doptimize=small -Dshots=true -j1 --summary all
+zig build -Doptimize=small
+```
+
+- Original release benchmark suite: 160 passed, 5 skipped (165 total).
+- Updated debug suite: 175 passed, 8 skipped (183 total).
+- Updated release suite without benchmarks: 175 passed, 8 skipped.
+- Updated release suite with benchmarks: 178 passed, 5 skipped.
+- Final macOS release executable: 4,849,025 bytes. No matching original
+  executable size was collected for this review, so no size reduction is claimed.
+- Isolated matching HTTP tests against the original and updated transports
+  verified two accepted TCP connections before versus one after, including
+  method/body/authorization isolation. Both isolated suites passed.
+
+Recorded serial benchmark samples:
+
+| CPU benchmark | Original | Updated samples |
+|---|---:|---:|
+| Load 2,000 messages | 7.6 ms | 10.8–12.5 ms |
+| Frame of that chat | 0.86 ms | 1.11–1.37 ms |
+| Parse a streamed chunk | 1.41 us | 1.82–2.21 us |
+| 10,464-byte streamed Markdown, mean frame | 802–804 us | 734–1,299 us |
+| Cached prose-x32 frame | 573–609 us | 562–909 us |
+
+These runs were affected by machine load and overlapping build work during
+parts of the session. Even the unchanged uncached parser baseline moved from
+417 us to 384–728 us between runs. The slower samples are recorded, not
+interpreted as proof of either improvement or regression; a repeatable isolated
+performance comparison remains necessary before claiming an overall speedup.
+The conversation arena sample was 2,226 KiB before and 2,320 KiB after; stream
+assembly remained 1,455 KiB for 488 KiB of text. Cache/source bookkeeping and
+up to four idle HTTP connection caches add memory; their real-window footprint
+has not been profiled. The verified wins are connection reuse, bounded event
+handling and reclamation of truncated messages, rather than an established
+whole-app timing or memory reduction.
+
+
+## Isolated stream storage and Metal experiments (2026-12-01)
+
+`zig build bench -Doptimize=small` now builds only a standalone stream benchmark,
+without compiling/running UI, agent, Rust math or network workloads. It warms up
+once, then measures seven runs of 100,000 five-byte text chunks. Its allocator
+wrapper reports successful allocation calls, successful resize/remap calls,
+current requested bytes and peak requested bytes. It verifies all tracked
+memory is released after every run. These counters do not measure allocator
+metadata, transient memory inside realloc, RSS or physical footprint.
+
+Growing answer text, reasoning and pending tool buffers now use the parent
+allocator directly. Superseded buffers can be freed/remapped as they grow;
+finalized call records/error text still use the answer arena and JSON parsing
+still reuses scratch storage. Storage is freed at the end of the attempt;
+there is no extra idle pool retaining large answers between turns.
+
+For 500,000 bytes of accumulated text, same c_allocator instrumentation:
+
+| Metric | Previous arena-backed arrays | Reclaimable arrays |
+|---|---:|---:|
+| Live/peak requested bytes at end of assembly | 2,247,984 | 592,815 |
+| Successful allocation calls | 11 | 4 |
+| Successful resize/remap calls | 0 | 18 |
+| Median chunk time, median of four paired runs | 0.7605 us | 0.776 us |
+
+Requested memory fell 73.6%. Allocation calls and resize calls are distinct;
+this does not claim fewer total allocator operations. The roughly 2% timing
+increase is recorded as a tradeoff, not a speedup. Paired run medians were
+0.767/0.758/0.756/0.763 us before and 0.832/0.784/0.768/0.768 us after,
+with order alternating. Existing UI benchmark memory reporting now includes
+all answer buffers instead of looking only at the arena. A new regression
+injects failure at every allocation in content/reasoning/tool-call assembly
+and verifies cleanup under the testing allocator.
+
+`python3 tools/bench_metal.py` runs a separate macOS experiment. It reads the
+pinned nanoui shader sources without changing them, compiles an offline Metal
+library, compiles a small Swift/Metal harness and alternates source/library
+loading in eight pairs. Artifacts and JSON results are written to a reported
+temporary directory. Requires Xcode's Metal tools and GPU access; adds no
+application dependency or runtime. The harness creates the three base SDR
+render pipelines, not a window or all of nanoui's rendering resources.
+
+On the AMD Radeon Pro 555X, warm total library-plus-pipeline medians were
+4.884 ms (source) and 3.160 ms (precompiled), excluding the first pair. An
+initial exploratory source run took 1,493 ms and the subsequent first library
+run 402 ms, but ordering and cache effects make that an uncontrolled cold
+comparison. No cold-app startup improvement is claimed. Saving about 1.7 ms
+warm does not currently justify patching/vendoring the pinned renderer, so
+Clover's normal shader-loading path is unchanged. An upstream integration can
+be reconsidered after a controlled app-level cold-start experiment.
+
+Validation: debug and release suites both passed 178 tests with 8 skipped
+(186 total); release executable built successfully. The isolated benchmark and
+checked-in Metal experiment both ran successfully. Earlier whole-app startup
+and footprint measurements have not been repeated for this change.

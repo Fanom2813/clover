@@ -29,19 +29,35 @@ pub const Root = struct {
     pub fn write(r: Root, name: []const u8, bytes: []const u8) !void {
         if (std.fs.path.dirname(name)) |d| try r.dir.createDirPath(r.io, d);
         var buf: [256]u8 = undefined;
-        const tmp = try std.fmt.bufPrint(&buf, "{s}.tmp", .{name});
+        var nonce: [8]u8 = undefined;
+        r.io.random(&nonce);
+        const tmp = try std.fmt.bufPrint(&buf, "{s}.{s}.tmp", .{ name, std.fmt.bytesToHex(nonce, .lower) });
+        errdefer r.dir.deleteFile(r.io, tmp) catch {};
         {
-            const f = try r.dir.createFile(r.io, tmp, .{ .permissions = private });
+            const f = try r.dir.createFile(r.io, tmp, .{ .permissions = private, .exclusive = true });
             defer f.close(r.io);
             try f.writeStreamingAll(r.io, bytes);
+            try f.sync(r.io);
         }
         try r.dir.rename(tmp, r.dir, name, r.io);
+        try r.syncParent(name);
+    }
+
+    fn syncParent(r: Root, name: []const u8) !void {
+        if (builtin.os.tag == .macos) {
+            // fsync the containing directory so the rename reaches disk too.
+            if (std.fs.path.dirname(name)) |parent| {
+                var d = try r.dir.openDir(r.io, parent, .{});
+                defer d.close(r.io);
+                if (std.c.fsync(d.handle) != 0) return error.InputOutput;
+            } else if (std.c.fsync(r.dir.handle) != 0) return error.InputOutput;
+        }
     }
 
     /// Appends one line: a conversation grows without being rewritten.
     pub fn appendLine(r: Root, name: []const u8, line: []const u8) !void {
         if (std.fs.path.dirname(name)) |d| try r.dir.createDirPath(r.io, d);
-        const f = try r.dir.createFile(r.io, name, .{ .truncate = false, .read = true, .permissions = private });
+        const f = try r.dir.createFile(r.io, name, .{ .truncate = false, .read = true, .permissions = private, .lock = .exclusive });
         defer f.close(r.io);
         var end = try f.length(r.io);
         // A line cut short by a crash is closed off before the next.
@@ -55,6 +71,8 @@ pub const Root = struct {
         }
         try f.writePositionalAll(r.io, line, end);
         try f.writePositionalAll(r.io, "\n", end + line.len);
+        try f.sync(r.io);
+        try r.syncParent(name);
     }
 
     pub fn delete(r: Root, name: []const u8) void {

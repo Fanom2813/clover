@@ -78,6 +78,7 @@ pub const App = struct {
     sidebar_open: bool = true,
 
     chats_arena: std.heap.ArenaAllocator,
+    chat_rows: std.ArrayList(history.Meta) = .empty,
     chats: []history.Meta = &.{},
     conv: ?history.Conversation = null,
     shown: usize = shown_step,
@@ -205,6 +206,7 @@ pub const App = struct {
         var it = a.keys.keyIterator();
         while (it.next()) |k| a.gpa.free(k.*);
         a.keys.deinit(a.gpa);
+        a.chat_rows.deinit(a.gpa);
         a.chats_arena.deinit();
         a.skills_arena.deinit();
         a.models_arena.deinit();
@@ -234,7 +236,31 @@ pub const App = struct {
 
     pub fn reloadChats(a: *App) void {
         _ = a.chats_arena.reset(.retain_capacity);
-        a.chats = history.list(a.chats_arena.allocator(), a.root) catch &.{};
+        a.chat_rows.clearRetainingCapacity();
+        a.chats = &.{};
+        const rows = history.list(a.chats_arena.allocator(), a.root) catch return;
+        a.chat_rows.appendSlice(a.gpa, rows) catch return;
+        a.chats = a.chat_rows.items;
+    }
+
+    fn touchChat(a: *App, id: []const u8) void {
+        for (a.chats, 0..) |*meta, i| {
+            if (!std.mem.eql(u8, meta.id, id)) continue;
+            meta.updated = util.nowSec(a.io);
+            const changed = meta.*;
+            std.mem.copyBackwards(history.Meta, a.chats[1 .. i + 1], a.chats[0..i]);
+            a.chats[0] = changed;
+            return;
+        }
+        if (a.conv) |conv| if (std.mem.eql(u8, conv.id, id)) {
+            const al = a.chats_arena.allocator();
+            a.chat_rows.ensureUnusedCapacity(a.gpa, 1) catch return a.failed("Could not update chat list", error.OutOfMemory);
+            const own_id = al.dupe(u8, id) catch return a.failed("Could not update chat list", error.OutOfMemory);
+            const title = al.dupe(u8, conv.title) catch return a.failed("Could not update chat list", error.OutOfMemory);
+            const now = util.nowSec(a.io);
+            a.chat_rows.insertAssumeCapacity(0, .{ .id = own_id, .title = title, .created = now, .updated = now });
+            a.chats = a.chat_rows.items;
+        };
     }
 
     /// The open chat's id, "" for one not begun.
@@ -299,7 +325,11 @@ pub const App = struct {
         a.keepDraft(own, "");
         history.delete(a.root, own);
         a.agents.forget(own);
-        a.reloadChats();
+        for (a.chats, 0..) |meta, i| if (std.mem.eql(u8, meta.id, own)) {
+            _ = a.chat_rows.orderedRemove(i);
+            a.chats = a.chat_rows.items;
+            break;
+        };
     }
 
     pub fn liveId(a: *const App) []const u8 {
@@ -539,7 +569,7 @@ pub const App = struct {
         a.refreshModels();
         const conv = &a.conv.?;
         try conv.add(a.root, .{ .role = .user, .content = typed, .files = files_sent, .time = util.nowSec(a.io) });
-        a.reloadChats();
+        a.touchChat(conv.id);
         try a.generate(al);
     }
 
@@ -730,7 +760,7 @@ pub const App = struct {
     /// Applies what the other threads reported. True if anything changed.
     pub fn drain(a: *App) bool {
         var batch = a.queue.take();
-        defer batch.deinit(a.gpa);
+        defer a.queue.recycle(&batch);
         for (batch.items) |*o| {
             defer o.arena.deinit();
             switch (o.event) {
@@ -740,8 +770,14 @@ pub const App = struct {
                     a.stream.content.clearRetainingCapacity();
                     a.stream.reasoning.clearRetainingCapacity();
                 },
-                .content => |t| a.stream.content.appendSlice(a.gpa, t) catch {},
-                .reasoning => |t| a.stream.reasoning.appendSlice(a.gpa, t) catch {},
+                .content => |t| a.stream.content.appendSlice(a.gpa, t) catch {
+                    a.engine.stop();
+                    a.failed("Could not display the answer", error.OutOfMemory);
+                },
+                .reasoning => |t| a.stream.reasoning.appendSlice(a.gpa, t) catch {
+                    a.engine.stop();
+                    a.failed("Could not display reasoning", error.OutOfMemory);
+                },
                 .notice => |t| replace(a.gpa, &a.stream.notice, t),
                 .approval => |p| {
                     a.clearApproval();
@@ -761,7 +797,7 @@ pub const App = struct {
                     if (d.err.len > 0) a.setBanner(d.err);
                     a.stream.clear(a.gpa);
                     a.clearApproval();
-                    a.reloadChats();
+                    a.touchChat(a.liveId());
                     a.sendQueued(d.err.len == 0);
                 },
                 .task => |t| {
@@ -770,7 +806,12 @@ pub const App = struct {
                 },
             }
         }
+        const queue_failed = a.queue.failed.swap(false, .acq_rel);
+        if (queue_failed) {
+            a.engine.stop();
+            a.setBanner("The event queue ran out of memory or exceeded its limit. The turn was stopped.");
+        }
         const spoke = a.drainSpeech();
-        return batch.items.len > 0 or spoke;
+        return batch.items.len > 0 or spoke or queue_failed;
     }
 };

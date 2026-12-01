@@ -86,6 +86,7 @@ pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
 /// image parts. Without pictures the content stays a plain string, which
 /// every server takes.
 fn user(gpa: std.mem.Allocator, w: *std.json.Stringify, m: history.Message) !void {
+    if (m.files.len == 0) return w.write(.{ .role = "user", .content = m.content });
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     try text.appendSlice(gpa, m.content);
@@ -174,6 +175,7 @@ const PendingCall = struct {
 
 /// An answer being put together from its chunks.
 pub const Answer = struct {
+    gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     /// For one chunk's parse, reset after each: memory does not grow with
     /// the number of chunks.
@@ -184,18 +186,36 @@ pub const Answer = struct {
     tokens_in: ?u64 = null,
     tokens_out: ?u64 = null,
     finished: bool = false,
+    received: usize = 0,
     /// The provider's words, when the stream carried an error.
     err: []const u8 = "",
+
+    pub const max_response = 16 << 20;
 
     pub const Piece = struct { content: []const u8 = "", reasoning: []const u8 = "" };
 
     pub fn init(gpa: std.mem.Allocator) Answer {
-        return .{ .arena = .init(gpa), .scratch = .init(gpa) };
+        return .{ .gpa = gpa, .arena = .init(gpa), .scratch = .init(gpa) };
     }
 
     pub fn deinit(a: *Answer) void {
+        a.content.deinit(a.gpa);
+        a.reasoning.deinit(a.gpa);
+        for (a.pending.items) |*p| {
+            p.id.deinit(a.gpa);
+            p.name.deinit(a.gpa);
+            p.args.deinit(a.gpa);
+        }
+        a.pending.deinit(a.gpa);
         a.scratch.deinit();
         a.arena.deinit();
+    }
+
+    /// Requested buffer capacities; excludes allocator bookkeeping.
+    pub fn retainedBytes(a: *const Answer) usize {
+        var bytes = a.arena.queryCapacity() + a.scratch.queryCapacity() + a.content.capacity + a.reasoning.capacity + a.pending.capacity * @sizeOf(PendingCall);
+        for (a.pending.items) |p| bytes += p.id.capacity + p.name.capacity + p.args.capacity;
+        return bytes;
     }
 
     pub fn empty(a: *const Answer) bool {
@@ -208,9 +228,11 @@ pub const Answer = struct {
             a.finished = true;
             return .{};
         }
+        if (data.len > max_response - a.received) return error.ResponseTooLarge;
+        a.received += data.len;
         _ = a.scratch.reset(.retain_capacity);
         const al = a.arena.allocator();
-        const chunk = util.fromJson(Chunk, a.scratch.allocator(), data) catch return .{};
+        const chunk = try util.fromJson(Chunk, a.scratch.allocator(), data);
         if (chunk.@"error") |e| if (e != .null) {
             a.err = try al.dupe(u8, errorText(e));
             return error.ProviderError;
@@ -226,23 +248,23 @@ pub const Answer = struct {
         var piece: Piece = .{};
         if (delta.content) |c| if (c == .string and c.string.len > 0) {
             const at = a.content.items.len;
-            try a.content.appendSlice(al, c.string);
+            try a.content.appendSlice(a.gpa, c.string);
             piece.content = a.content.items[at..];
         };
         if (delta.reasoning_content orelse delta.reasoning) |r| if (r.len > 0) {
             const at = a.reasoning.items.len;
-            try a.reasoning.appendSlice(al, r);
+            try a.reasoning.appendSlice(a.gpa, r);
             piece.reasoning = a.reasoning.items[at..];
         };
         if (delta.tool_calls) |deltas| for (deltas, 0..) |c, i| {
             const index = c.index orelse i;
             if (index >= 64) return error.ProviderError;
-            while (a.pending.items.len <= index) try a.pending.append(al, .{});
+            while (a.pending.items.len <= index) try a.pending.append(a.gpa, .{});
             const p = &a.pending.items[index];
-            if (c.id) |id| if (p.id.items.len == 0) try p.id.appendSlice(al, id);
+            if (c.id) |id| if (p.id.items.len == 0) try p.id.appendSlice(a.gpa, id);
             if (c.function) |f| {
-                if (f.name) |n| if (p.name.items.len == 0) try p.name.appendSlice(al, n);
-                if (f.arguments) |s| try p.args.appendSlice(al, s);
+                if (f.name) |n| if (p.name.items.len == 0) try p.name.appendSlice(a.gpa, n);
+                if (f.arguments) |s| try p.args.appendSlice(a.gpa, s);
             }
         };
         return piece;
@@ -422,4 +444,24 @@ test "attached files reach the model" {
     const picture = try body(gpa, .{ .model = "m", .messages = &.{.{ .role = .user, .files = &.{.{ .name = "p.png", .mime = "image/png", .data = "QUJD" }} }} });
     defer gpa.free(picture);
     try std.testing.expect(std.mem.indexOf(u8, picture, "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,QUJD\"}}") != null);
+}
+
+test "invalid JSON and aggregate response overflow are errors" {
+    var a = Answer.init(std.testing.allocator);
+    defer a.deinit();
+    try std.testing.expectError(error.UnexpectedEndOfInput, a.event("{"));
+    a.received = Answer.max_response - 1;
+    try std.testing.expectError(error.ResponseTooLarge, a.event("{}"));
+}
+
+test "answer growing buffers clean up after every allocation failure" {
+    const S = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var a = Answer.init(gpa);
+            defer a.deinit();
+            for (0..20) |_| _ = try a.event("{\"choices\":[{\"delta\":{\"content\":\"hello\",\"reasoning\":\"think\",\"tool_calls\":[{\"index\":0,\"id\":\"id\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}");
+            _ = try a.calls();
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, S.run, .{});
 }

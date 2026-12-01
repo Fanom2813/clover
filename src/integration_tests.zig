@@ -405,3 +405,81 @@ test "live: a keyless provider answers" {
     if (ledger.quota(provider.id)) |q| std.debug.print("quota: {d}/{d} requests\n", .{ q.requests_left, q.requests_limit });
     try std.testing.expect(collected.err_len == 0 and collected.messages == 1);
 }
+
+test "HTTP reuses a connection without leaking POST headers or body into GET" {
+    const S = struct {
+        fn reply(path: []const u8, head: []const u8, body: []const u8) mock.Reply {
+            if (std.mem.eql(u8, path, "/first") and std.mem.startsWith(u8, head, "POST ") and
+                std.mem.indexOf(u8, head, "Authorization: Bearer test") != null and std.mem.eql(u8, body, "hello"))
+                return .{ .body = "first", .keep_alive = true };
+            if (std.mem.eql(u8, path, "/second") and std.mem.startsWith(u8, head, "GET ") and
+                std.mem.indexOf(u8, head, "Authorization:") == null and body.len == 0)
+                return .{ .body = "second" };
+            return .{ .status = 400, .body = "bad request state" };
+        }
+    };
+    const server = try mock.Server.start(gpa, io, S.reply);
+    defer server.stop(gpa);
+    var buf: [128]u8 = undefined;
+    const first = try net.fetch(gpa, .{ .method = "POST", .url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/first", .{server.port}), .body = "hello", .headers = &.{.{ .name = "Authorization", .value = "Bearer test" }} }, 1024);
+    defer first.deinit(gpa);
+    try std.testing.expectEqualStrings("first", first.body);
+    const second = try net.fetch(gpa, .{ .url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/second", .{server.port}) }, 1024);
+    defer second.deinit(gpa);
+    try std.testing.expectEqualStrings("second", second.body);
+    try std.testing.expectEqual(1, server.accepted.load(.acquire));
+}
+
+test "malformed provider responses are contained and the engine can answer again" {
+    const S = struct {
+        fn reply(path: []const u8, _: []const u8, _: []const u8) mock.Reply {
+            if (std.mem.startsWith(u8, path, "/broken")) return .{ .headers = sse_head, .body = "data: {\n\n" };
+            if (std.mem.startsWith(u8, path, "/partial")) return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\ndata: {\n\n" };
+            return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"ready\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" };
+        }
+    };
+    const server = try mock.Server.start(gpa, io, S.reply);
+    defer server.stop(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root: files.Root = .{ .io = io, .dir = tmp.dir, .path = "" };
+    var route: router.Router = .{ .gpa = gpa, .io = io };
+    defer route.deinit();
+    var ledger = try usage.Ledger.load(gpa, root);
+    defer ledger.deinit();
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var pool: tools.Pool = .{ .gpa = gpa, .io = io, .environ = &environ };
+    defer pool.deinit();
+    var collected: Collected = .{};
+    defer collected.text.deinit(gpa);
+    var queue: events.Queue = .{ .gpa = gpa, .io = io, .wake = Collected.wake, .wake_ctx = &collected };
+    defer queue.deinit();
+    var e: engine.Engine = .{ .gpa = gpa, .io = io, .router = &route, .ledger = &ledger, .pool = &pool, .queue = &queue };
+    defer e.deinit();
+    e.retry_base_ms = 1;
+    for ([_][]const u8{ "broken", "partial", "healthy" }) |kind| {
+        collected.text.clearRetainingCapacity();
+        collected = .{ .text = collected.text };
+        var buf: [128]u8 = undefined;
+        const url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/{s}", .{ server.port, kind });
+        try e.start(.{
+            .endpoints = &.{.{ .id = kind, .name = kind, .base_url = url, .keyless = true }},
+            .candidates = &.{.{ .provider = kind, .model = "m" }},
+            .messages = &.{.{ .role = .user, .content = "hi" }},
+        });
+        try collected.drain(&queue);
+        if (std.mem.eql(u8, kind, "broken")) {
+            try std.testing.expectEqual(0, collected.messages);
+            try std.testing.expect(std.mem.indexOf(u8, collected.err[0..collected.err_len], "invalid response") != null);
+        } else if (std.mem.eql(u8, kind, "partial")) {
+            try std.testing.expectEqualStrings("half", collected.text.items);
+            try std.testing.expectEqual(1, collected.messages);
+            try std.testing.expect(collected.notices > 0);
+        } else {
+            try std.testing.expectEqualStrings("ready", collected.text.items);
+            try std.testing.expectEqual(0, collected.err_len);
+        }
+        try std.testing.expect(!e.busy());
+    }
+}
