@@ -10,6 +10,8 @@ pub const Failure = union(enum) {
     exhausted,
     /// Asked to slow down, for this many seconds if it said.
     rate_limited: ?i64,
+    /// A gateway's upstream limited this one model; its others may answer.
+    upstream_limited: ?i64,
     /// This model is gone or not allowed.
     model,
     /// Network or server trouble.
@@ -23,7 +25,11 @@ pub fn classify(status: u16, retry_after: ?i64, message: []const u8) Failure {
     return switch (status) {
         401, 403 => .auth,
         402 => .exhausted,
-        429 => .{ .rate_limited = retry_after },
+        // How OpenRouter and gateways built on it pass on an upstream's refusal.
+        429 => if (std.ascii.findIgnoreCase(message, "provider returned error") != null)
+            .{ .upstream_limited = retry_after }
+        else
+            .{ .rate_limited = retry_after },
         404, 410 => .model,
         400, 413, 422 => if (std.ascii.findIgnoreCase(message, "api key") != null or std.ascii.findIgnoreCase(message, "api_key") != null)
             .auth
@@ -86,14 +92,14 @@ pub const Router = struct {
         r.mutex.lockUncancelable(r.io);
         defer r.mutex.unlock(r.io);
         var buf: [320]u8 = undefined;
-        const h = try r.slot(if (f == .model) modelKey(&buf, c.provider, c.model) else c.provider);
+        const h = try r.slot(if (f == .model or f == .upstream_limited) modelKey(&buf, c.provider, c.model) else c.provider);
         const strikes = h.strikes;
         h.strikes +|= 1;
         const backoff = @as(i64, 1) << @min(strikes, 7);
         switch (f) {
             .auth => h.blocked = true,
             .exhausted => h.until = now + 6 * 3600,
-            .rate_limited => |after| h.until = now + std.math.clamp(after orelse 30 * backoff, 1, 6 * 3600),
+            .rate_limited, .upstream_limited => |after| h.until = now + std.math.clamp(after orelse 30 * backoff, 1, 6 * 3600),
             .model => h.until = now + 3600,
             .transient => h.until = now + @min(10 * backoff, 600),
             .request => unreachable,
@@ -212,4 +218,10 @@ test "failures cool down, keys block, quota is respected, round robin turns" {
     try std.testing.expectEqual(3, (try r.order(a, &all, &quotas, false, 3000)).len);
     try std.testing.expect(classify(400, null, "Invalid API Key") == .auth);
     try std.testing.expect(classify(400, null, "context too long") == .request);
+    // One model limited upstream leaves the gateway's other models usable.
+    const gateway = [_]Candidate{ .{ .provider = "g", .model = "x" }, .{ .provider = "g", .model = "y" } };
+    try r.failed(gateway[0], classify(429, null, "Provider returned error"), "busy", 4000);
+    got = try r.order(a, &gateway, quotas[0..2], false, 4000);
+    try std.testing.expectEqual(1, got.len);
+    try std.testing.expectEqualStrings("y", got[0].model);
 }

@@ -71,6 +71,13 @@ pub fn timeline(c: *ui.Context, app: *App, compact: bool) void {
         message(c, app, m, i + 1 == messages.len);
     }
     if (app.liveHere()) streaming(c, app);
+    // With the banner dismissed, or after a restart, the way back is here.
+    if (app.banner.items.len == 0 and app.unanswered()) {
+        ui.key(c, "retry");
+        const row = ui.div(c).row().wFull().justifyEnd();
+        defer row.end();
+        if (widgets.iconTextButton(c, "arrow.clockwise", "Retry", .ghost)) app.retry();
+    }
 }
 
 fn message(c: *ui.Context, app: *App, m: history.Message, last: bool) void {
@@ -257,6 +264,7 @@ fn notices(c: *ui.Context, app: *App) void {
             defer body.end();
             ui.text(c, app.banner.items, .{ .size = 12.5, .wrap = true });
         }
+        if (app.unanswered() and widgets.button(c, "Retry", .secondary)) app.retry();
         if (widgets.iconButton(c, "xmark", "Dismiss", false)) app.banner.clearRetainingCapacity();
     }
 }

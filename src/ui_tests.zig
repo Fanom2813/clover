@@ -94,6 +94,7 @@ test "a keyless provider connects, and sending without a server says why" {
     try f.tester(&t);
     defer t.deinit();
     try std.testing.expect(t.hasText("What should we work on?") and !t.hasText("Browse providers"));
+    f.app.engine.retry_base_ms = 1;
     f.app.composer.set("hello there");
     f.app.send();
     var waited: usize = 0;
@@ -103,6 +104,15 @@ test "a keyless provider connects, and sending without a server says why" {
     try std.testing.expectEqual(1, f.app.chats.len);
     try std.testing.expectEqualStrings("hello there", f.app.chats[0].title);
     try std.testing.expect(std.mem.indexOf(u8, f.app.banner.items, "No provider could answer") != null);
+    // The failed turn can be asked again, without repeating the prompt.
+    try t.clickText("Retry");
+    try std.testing.expect(f.app.engine.busy() or f.app.queue.items.items.len > 0);
+    waited = 0;
+    while (f.app.engine.busy() and waited < 1000) : (waited += 1) try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    t.advance(0.1);
+    t.settle(1);
+    try std.testing.expectEqual(1, f.app.conv.?.messages.items.len);
+    try std.testing.expect(t.hasText("Retry"));
     f.app.deleteChat(f.app.chats[0].id);
     try std.testing.expectEqual(0, f.app.chats.len);
 }

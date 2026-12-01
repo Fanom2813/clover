@@ -22,6 +22,8 @@ const io = std.testing.io;
 const sse_head = "Content-Type: text/event-stream\r\n";
 var asked_for_skill = std.atomic.Value(bool).init(false);
 
+var flaky_calls = std.atomic.Value(u32).init(0);
+
 fn handle(path: []const u8, head: []const u8, body: []const u8) mock.Reply {
     if (std.mem.eql(u8, path, "/limited/chat/completions"))
         return .{ .status = 429, .headers = "Content-Type: application/json\r\nRetry-After: 40\r\n", .body = "{\"error\":{\"message\":\"slow down\"}}" };
@@ -32,6 +34,11 @@ fn handle(path: []const u8, head: []const u8, body: []const u8) mock.Reply {
             return .{ .headers = quota, .body = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"use_skill\",\"arguments\":\"{\\\"name\\\":\\\"greet\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n" };
         }
         return .{ .headers = quota, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"there\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n" };
+    }
+    // Limited twice, then answers.
+    if (std.mem.eql(u8, path, "/flaky/chat/completions")) {
+        if (flaky_calls.fetchAdd(1, .acq_rel) < 2) return .{ .status = 429, .body = "{\"error\":{\"message\":\"Provider returned error\"}}" };
+        return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"back\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" };
     }
     if (std.mem.eql(u8, path, "/cut/chat/completions"))
         return .{ .headers = sse_head, .body = "data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n" };
@@ -195,6 +202,39 @@ test "an answer cut off midway is kept and reported, not regenerated" {
     try std.testing.expectEqual(1, collected.messages);
     try std.testing.expect(collected.estimated);
     try std.testing.expect(collected.notices >= 1);
+}
+
+test "a rate limited request is retried until it is answered" {
+    const server = try mock.Server.start(gpa, io, handle);
+    defer server.stop(gpa);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root: files.Root = .{ .io = io, .dir = tmp.dir, .path = "" };
+    var route: router.Router = .{ .gpa = gpa, .io = io };
+    defer route.deinit();
+    var ledger = try usage.Ledger.load(gpa, root);
+    defer ledger.deinit();
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var pool: tools.Pool = .{ .gpa = gpa, .io = io, .environ = &environ };
+    defer pool.deinit();
+    var collected: Collected = .{};
+    defer collected.text.deinit(gpa);
+    var queue: events.Queue = .{ .gpa = gpa, .io = io, .wake = Collected.wake, .wake_ctx = &collected };
+    defer queue.deinit();
+    var e: engine.Engine = .{ .gpa = gpa, .io = io, .router = &route, .ledger = &ledger, .pool = &pool, .queue = &queue, .retry_base_ms = 1 };
+    defer e.deinit();
+    var buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&buf, "http://127.0.0.1:{d}/flaky", .{server.port});
+    try e.start(.{
+        .endpoints = &.{.{ .id = "t-flaky", .name = "Flaky", .base_url = url, .keyless = true }},
+        .candidates = &.{.{ .provider = "t-flaky", .model = "m" }},
+        .messages = &.{.{ .role = .user, .content = "hi" }},
+    });
+    try collected.drain(&queue);
+    try std.testing.expectEqualStrings("", collected.err[0..collected.err_len]);
+    try std.testing.expectEqualStrings("back", collected.text.items);
+    try std.testing.expectEqual(3, flaky_calls.load(.acquire));
 }
 
 test "MCP over stdio: tools, a call, and a secret in the environment" {

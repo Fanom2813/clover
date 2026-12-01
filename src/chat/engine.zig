@@ -44,6 +44,10 @@ pub const Job = struct {
 pub const Decision = enum(u8) { pending, once, always, deny };
 
 const max_rounds = 50;
+/// How often a request nothing could answer is tried again, and the longest
+/// wait worth sitting through; a longer one is left to the user.
+const max_retries = 4;
+const max_wait_s = 60;
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
@@ -58,6 +62,8 @@ pub const Engine = struct {
     /// The command the turn is waiting on, or 0.
     waiting_on: std.atomic.Value(u32) = .init(0),
     thread: ?std.Thread = null,
+    /// The first wait before trying again; it doubles each time.
+    retry_base_ms: u32 = 2000,
     running: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
     decision: std.atomic.Value(Decision) = .init(.pending),
@@ -130,7 +136,7 @@ pub const Engine = struct {
             if (e.cancel.load(.acquire)) return "";
             const outcome = try e.generate(a, job, messages.items, set.tools.items);
             switch (outcome) {
-                .failed => |why| return why,
+                .failed => |f| return f.why,
                 .answered => |m| {
                     try messages.append(a, m);
                     e.queue.push(.{ .message = m });
@@ -154,37 +160,91 @@ pub const Engine = struct {
         e.queue.push(.{ .notice = w.buffered() });
     }
 
-    const Outcome = union(enum) { answered: history.Message, failed: []const u8 };
+    const Failed = struct { why: []const u8, kind: router.Failure = .request };
+    const Outcome = union(enum) { answered: history.Message, failed: Failed };
+
+    /// How long the provider asked for, if another try could succeed; null
+    /// if it would only fail the same way.
+    fn retryable(kind: router.Failure) ?i64 {
+        const after: i64 = switch (kind) {
+            .rate_limited, .upstream_limited => |after| after orelse 0,
+            .transient => 0,
+            .auth, .exhausted, .model, .request => return null,
+        };
+        return if (after > max_wait_s) null else after;
+    }
+
+    /// Waits, unless the user stops the turn first.
+    fn pause(e: *Engine, ms: u64) !void {
+        var left = ms;
+        while (!e.cancel.load(.acquire)) {
+            if (left == 0) return;
+            const step = @min(left, 50);
+            try std.Io.sleep(e.io, .fromMilliseconds(@intCast(step)), .awake);
+            left -= step;
+        }
+        return error.Cancelled;
+    }
 
     fn generate(e: *Engine, a: std.mem.Allocator, job: Job, messages: []const history.Message, offered: []const openai.Tool) !Outcome {
-        if (job.candidates.len == 0) return .{ .failed = "No provider is connected. Open Providers and add a key, or connect a keyless one." };
+        if (job.candidates.len == 0) return .{ .failed = .{ .why = "No provider is connected. Open Providers and add a key, or connect a keyless one." } };
         const quotas = try a.alloc(?usage.Quota, job.candidates.len);
         for (job.candidates, quotas) |c, *q| q.* = e.ledger.quota(c.provider);
-        const now = util.nowSec(e.io);
-        const order = try e.router.order(a, job.candidates, quotas, job.round_robin, now);
+        var now = util.nowSec(e.io);
+        var order = try e.router.order(a, job.candidates, quotas, job.round_robin, now);
+        // All resting, but one is ready soon: wait for it.
+        if (order.len == 0) if (e.router.soonest(job.candidates, quotas, now)) |wait| if (wait <= max_wait_s) {
+            e.notice("Every provider is resting. Trying again in {d} s…", .{@max(wait, 1)});
+            try e.pause(@intCast(@max(wait, 1) * 1000));
+            e.notice("", .{});
+            now = util.nowSec(e.io);
+            order = try e.router.order(a, job.candidates, quotas, job.round_robin, now);
+        };
         if (order.len == 0) {
             if (e.router.soonest(job.candidates, quotas, now)) |wait|
-                return .{ .failed = try std.fmt.allocPrint(a, "Every connected provider is resting after errors or limits. The next is ready in {d} s.{s}", .{ @max(wait, 1), e.reasons(a, job) }) };
-            return .{ .failed = try std.fmt.allocPrint(a, "Every connected provider refused its key.{s}", .{e.reasons(a, job)}) };
+                return .{ .failed = .{ .why = try std.fmt.allocPrint(a, "Every connected provider is resting after errors or limits. The next is ready in {d} s.{s}", .{ @max(wait, 1), e.reasons(a, job) }) } };
+            return .{ .failed = .{ .why = try std.fmt.allocPrint(a, "Every connected provider refused its key.{s}", .{e.reasons(a, job)}) } };
         }
+
         var last: []const u8 = "";
-        for (order) |c| {
-            if (e.cancel.load(.acquire)) return error.Cancelled;
-            const endpoint = for (job.endpoints) |x| {
-                if (std.mem.eql(u8, x.id, c.provider)) break x;
-            } else continue;
-            // An earlier candidate may have rested or blocked this provider.
-            const h = e.router.status(c.provider);
-            if (h.blocked or h.until > util.nowSec(e.io)) continue;
-            switch (try e.attempt(a, job, endpoint, c, messages, offered)) {
-                .answered => |m| return .{ .answered = m },
-                .failed => |why| {
-                    last = try std.fmt.allocPrint(a, "{s} ({s}): {s}", .{ endpoint.name, c.model, why });
-                    e.notice("{s}", .{last});
-                },
+        var retries: u5 = 0;
+        while (true) {
+            // Providers that failed as a whole in this pass.
+            var down: std.ArrayList([]const u8) = .empty;
+            var again: std.ArrayList(router.Candidate) = .empty;
+            var asked: ?i64 = null;
+            pass: for (order) |c| {
+                if (e.cancel.load(.acquire)) return error.Cancelled;
+                const endpoint = for (job.endpoints) |x| {
+                    if (std.mem.eql(u8, x.id, c.provider)) break x;
+                } else continue;
+                for (down.items) |id| if (std.mem.eql(u8, id, c.provider)) continue :pass;
+                switch (try e.attempt(a, job, endpoint, c, messages, offered, retries == 0)) {
+                    .answered => |m| return .{ .answered = m },
+                    .failed => |f| {
+                        last = try std.fmt.allocPrint(a, "{s} ({s}): {s}", .{ endpoint.name, c.model, f.why });
+                        e.notice("{s}", .{last});
+                        switch (f.kind) {
+                            .model, .upstream_limited, .request => {},
+                            .auth, .exhausted, .rate_limited, .transient => try down.append(a, c.provider),
+                        }
+                        if (retryable(f.kind)) |after| {
+                            try again.append(a, c);
+                            asked = if (asked) |x| @min(x, after) else after;
+                        }
+                    },
+                }
             }
+            if (again.items.len == 0 or retries == max_retries) break;
+            const ms: u64 = @max(@as(u64, e.retry_base_ms) << @intCast(retries), @as(u64, @intCast(asked.?)) * 1000);
+            retries += 1;
+            e.notice("{s}\nTrying again in {d} s (retry {d} of {d})…", .{ last, (ms + 999) / 1000, retries, max_retries });
+            try e.pause(ms);
+            e.notice("Retry {d} of {d}…", .{ retries, max_retries });
+            order = again.items;
         }
-        return .{ .failed = try std.fmt.allocPrint(a, "No provider could answer. Last error — {s}", .{last}) };
+        const tried: []const u8 = if (retries == 0) "" else try std.fmt.allocPrint(a, " after {d} retries", .{retries});
+        return .{ .failed = .{ .why = try std.fmt.allocPrint(a, "No provider could answer{s}. Last error — {s}", .{ tried, last }) } };
     }
 
     fn reasons(e: *Engine, a: std.mem.Allocator, job: Job) []const u8 {
@@ -239,17 +299,17 @@ pub const Engine = struct {
         }
     };
 
-    fn attempt(e: *Engine, a: std.mem.Allocator, job: Job, endpoint: Endpoint, c: router.Candidate, messages: []const history.Message, offered: []const openai.Tool) !Outcome {
+    fn attempt(e: *Engine, a: std.mem.Allocator, job: Job, endpoint: Endpoint, c: router.Candidate, messages: []const history.Message, offered: []const openai.Tool, first: bool) !Outcome {
         var key: ?[]u8 = null;
         defer if (key) |k| secrets.wipe(a, k);
         var account_buf: [128]u8 = undefined;
         key = secrets.get(a, registry.secretAccount(&account_buf, endpoint.id)) catch |x| blk: {
-            if (!endpoint.keyless) return .{ .failed = secrets.explain(x) };
+            if (!endpoint.keyless) return .{ .failed = .{ .why = secrets.explain(x) } };
             break :blk null;
         };
         if (key == null and !endpoint.keyless) {
             try e.router.failed(c, .auth, "No API key saved.", util.nowSec(e.io));
-            return .{ .failed = "no API key saved" };
+            return .{ .failed = .{ .why = "no API key saved", .kind = .auth } };
         }
 
         var headers: std.ArrayList(net.Header) = .empty;
@@ -337,9 +397,10 @@ pub const Engine = struct {
             }) catch {};
 
             if (failure) |f| {
-                if (!cancelled) try e.router.failed(c, f.kind, f.why, util.nowSec(e.io));
+                // Retries of one turn do not lengthen the rest each time.
+                if (!cancelled and first) try e.router.failed(c, f.kind, f.why, util.nowSec(e.io));
                 // Nothing shown yet: another provider can answer cleanly.
-                if (!produced) return .{ .failed = f.why };
+                if (!produced) return .{ .failed = .{ .why = f.why, .kind = f.kind } };
             } else if (!cancelled) e.router.succeeded(c);
             if (cancelled and !produced) return error.Cancelled;
             if (failure) |f| e.notice("{s} stopped partway: {s}", .{ endpoint.name, f.why });

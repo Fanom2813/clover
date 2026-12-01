@@ -515,6 +515,25 @@ pub const App = struct {
         a.generate(arena.allocator()) catch |e| a.failed("Could not send", e);
     }
 
+    /// Whether the open conversation is still waiting for its answer: the
+    /// turn failed, was stopped, or Clover quit during it.
+    pub fn unanswered(a: *const App) bool {
+        if (a.engine.running.load(.acquire)) return false;
+        const conv = if (a.conv) |*c| c else return false;
+        const messages = conv.messages.items;
+        return messages.len > 0 and messages[messages.len - 1].role != .assistant;
+    }
+
+    /// Asks again now, forgetting any rest the providers were given. The
+    /// conversation is kept as it is, so tools already run are not repeated.
+    pub fn retry(a: *App) void {
+        if (!a.unanswered()) return;
+        for (a.cfg.value.providers) |s| a.route.reset(s.id);
+        var arena: std.heap.ArenaAllocator = .init(a.gpa);
+        defer arena.deinit();
+        a.generate(arena.allocator()) catch |e| a.failed("Could not send", e);
+    }
+
     /// What the next turn would be sent to, in rotation order.
     pub fn plan(a: *App, al: std.mem.Allocator, endpoints: *std.ArrayList(engine.Endpoint), candidates: *std.ArrayList(router.Candidate)) !void {
         const cfg = a.cfg.value;

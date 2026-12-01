@@ -49,9 +49,16 @@ free chat models (or the one you chose). On `openrouter` and `kilo-code` only
 | 401/403, or an "API key" error | provider blocked until its key changes |
 | 402 | provider rests 6 hours |
 | 429 | rests for `Retry-After`, else an increasing backoff |
+| 429 "Provider returned error" (a gateway's upstream) | that model rests the same way; the provider's other models are tried |
 | 404/410, "model not found" | that model rests 1 hour |
 | 5xx, network | provider rests with backoff, up to 10 minutes |
 | other 400/413/422 | next candidate; no penalty |
+
+When every candidate has failed and a 429, 5xx or network error was among the
+reasons, those requests are retried up to 4 times, waiting 2, 4, 8 and 16 s, or
+`Retry-After` if that is longer. A `Retry-After` over 60 s is not waited for.
+Stop ends the wait. **Retry** on a failed turn clears every rest and asks again
+without removing messages, so finished tool calls are not run twice.
 
 A provider whose headers said nothing is left is skipped until its reset. If an
 answer breaks off after text appeared, it is kept and marked in a notice, not
