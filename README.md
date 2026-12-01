@@ -31,8 +31,11 @@ and Apple Silicon builds compile but have **not been run** — see
 2. Chat. *Auto rotate* tries your providers in order; pin a model from the
    composer when you want one in particular.
 3. **Usage** shows what was spent and what providers say is left.
-4. **MCP servers**, **Skills** and **Agents** add tools and instructions. Tools
-   never run without your approval.
+4. **MCP servers**, **Skills** and **Agents** add tools and instructions.
+5. **Project folder** (composer): the model can then read and edit files and run
+   commands there. *Supervised* (the default) asks before each command and
+   change, *Auto-accept edits* lets edits in the folder through, *Full access*
+   asks nothing. Commands are **not sandboxed**.
 
 Shortcuts (Ctrl on Linux and Windows): ⌘K search, ⌘N new chat, ⌘B sidebar,
 Esc back. The menu-bar icon opens a compact chat.

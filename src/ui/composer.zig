@@ -6,6 +6,7 @@ const kit = nanoui.kit;
 const theme = @import("theme.zig");
 const widgets = @import("widgets.zig");
 const anim = @import("anim.zig");
+const config = @import("../core/config.zig");
 const registry = @import("../core/registry.zig");
 const usage = @import("../core/usage.zig");
 const util = @import("../core/util.zig");
@@ -54,6 +55,14 @@ pub fn view(c: *ui.Context, app: *App, compact: bool) void {
     }
     if (app.queued.items.len > 0 and app.liveHere()) queuedRow(c, app);
 
+    // Where the model may work, and how freely. On their own row: the one
+    // below is full at the narrowest window.
+    if (!compact) {
+        const where = ui.div(c).row().wFull().gap(4).itemsCenter();
+        defer where.end();
+        folderPicker(c, app);
+        if (app.cfg.value.folder.len > 0) modePicker(c, app);
+    }
     const row = ui.div(c).row().wFull().gap(4).itemsCenter();
     defer row.end();
     // The file panel would close the tray's popover, so only the window has it.
@@ -407,6 +416,57 @@ fn agentPicker(c: *ui.Context, app: *App) void {
         var v = app.cfg.value;
         v.agent = name;
         app.cfg.commit(v) catch |e| app.failed("Could not save", e);
+        state.open = false;
+        c.changed = true;
+    }
+}
+
+fn folderPicker(c: *ui.Context, app: *App) void {
+    const state = c.state(Picker, "folder-picker");
+    const folder = app.cfg.value.folder;
+    const trigger = pickerButton(c, "folder", if (folder.len == 0) "No project folder" else std.fs.path.basename(folder), &state.open);
+    trigger.end();
+    const anchor = c.rects.get(trigger.id());
+    const panel = kit.popover(c, "folders", &state.open, anchor, .{ .width = 320, .placement = .top_start }) orelse return;
+    defer panel.end();
+    ui.text(c, "With a folder open, the model can read and change files and run commands in it. Commands are not sandboxed.", .{ .size = 11, .color = c.theme.muted, .wrap = true });
+    var chosen: ?[]const u8 = null;
+    if (folder.len > 0 and option(c, "Close folder", folder, false)) chosen = "";
+    if (option(c, "Open folder…", "", false)) {
+        state.open = false;
+        c.changed = true;
+        const paths = (nanoui.dialog.open(app.gpa, .{ .title = "Open a project folder", .button = "Open", .files = false, .directories = true }) catch return) orelse return;
+        defer nanoui.dialog.freePaths(app.gpa, paths);
+        if (paths.len > 0) app.setFolder(paths[0]);
+        return;
+    }
+    if (chosen) |path| {
+        app.setFolder(path);
+        state.open = false;
+        c.changed = true;
+    }
+}
+
+const modes = [_]struct { value: config.Mode, icon: []const u8, label: []const u8, detail: []const u8 }{
+    .{ .value = .supervised, .icon = "lock", .label = "Supervised", .detail = "Ask before commands and file changes" },
+    .{ .value = .accept_edits, .icon = "pencil", .label = "Auto-accept edits", .detail = "Edit in the folder; ask for the rest" },
+    .{ .value = .full_access, .icon = "exclamationmark.triangle", .label = "Full access", .detail = "Run and edit anything without asking" },
+};
+
+fn modePicker(c: *ui.Context, app: *App) void {
+    const state = c.state(Picker, "mode-picker");
+    const current = modes[@backingInt(app.cfg.value.mode)];
+    const trigger = pickerButton(c, current.icon, current.label, &state.open);
+    trigger.end();
+    const anchor = c.rects.get(trigger.id());
+    const panel = kit.popover(c, "modes", &state.open, anchor, .{ .width = 300, .placement = .top_start }) orelse return;
+    defer panel.end();
+    for (modes, 0..) |m, i| {
+        ui.keyInt(c, i);
+        if (!option(c, m.label, m.detail, m.value == app.cfg.value.mode)) continue;
+        var v = app.cfg.value;
+        v.mode = m.value;
+        app.cfg.commit(v) catch |x| app.failed("Could not save", x);
         state.open = false;
         c.changed = true;
     }

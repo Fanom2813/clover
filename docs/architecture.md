@@ -8,6 +8,7 @@ src/app.zig         application state and actions (no drawing)
 src/tasks.zig       background work: model discovery, sign-in, MCP test
 src/ui/             views only; they call App
 src/chat/           one turn on its own thread: rotate, stream, run tools
+src/agent/          the project-folder tools, permission modes, command processes
 src/core/           config, history, usage, router, registry, HTTP, secrets, OAuth
 src/providers/      the wire protocol and rate-limit headers
 src/mcp/ src/skills/
@@ -63,10 +64,38 @@ silently regenerated elsewhere.
 - Requests go only to `https` (or `http` on loopback); redirects are not
   followed; header values with line breaks are refused.
 - Provider error text is scrubbed of the key before display or storage.
-- MCP tools and skill scripts need approval (once, or for the tool until quit).
+- MCP tools and skill scripts need approval (once, or for the tool until quit),
+  except in *Full access* mode.
   Servers are started without a shell; their stderr is discarded.
 - Skill file reads and scripts cannot leave the skill's folder, links included.
 - OAuth uses PKCE, a loopback listener and a `state` check.
+
+## Coding tools
+
+T3 Code runs no tools itself: the Codex and Claude programs do, and it shows
+their approvals and background work. Clover talks to plain model APIs, so
+`src/agent/` does the work: `bash`, `bash_output`, `bash_stop`, `read_file`,
+`write_file`, `edit_file`, offered only when a project folder is open.
+
+| Mode | Asks before |
+|---|---|
+| Supervised (default) | every command, every change, reads outside the folder, MCP tools, skill scripts |
+| Auto-accept edits | the same, but not ordinary changes inside the folder |
+| Full access | nothing |
+
+- Paths are resolved through links before the question is asked. Changes to
+  `.git`, shell profiles, agent settings and the like are asked about even when
+  edits are accepted.
+- There is no list of "safe" commands: a shell line cannot be judged reliably
+  from its text. "Allow for session" covers that exact line.
+- T3 Code's *Auto* mode relies on the provider judging each action; these APIs
+  offer no such thing, so it is left out.
+- A command is a process group with one reader thread and at most 32 KB of
+  output kept. The turn waits 120 s (the model may ask up to 600); then, or when
+  you press *Move to background*, it carries on alone. Stop ends the command
+  being waited on, not background ones; quitting ends all. At most 8 run at once.
+- Nothing polls while idle: output wakes the interface, coalesced to one wake
+  per redraw.
 
 ## Voice input
 

@@ -24,5 +24,8 @@ test {
     _ = @import("chat/events.zig");
     _ = @import("chat/tools.zig");
     _ = @import("chat/engine.zig");
+    _ = @import("agent/shells.zig");
+    _ = @import("agent/edits.zig");
+    _ = @import("agent/coding.zig");
     _ = @import("integration_tests.zig");
 }

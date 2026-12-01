@@ -12,7 +12,9 @@ pub const Event = union(enum) {
     /// Something worth showing: a failover, a wait.
     notice: []const u8,
     /// A tool wants to run; answered with `Engine.decide`.
-    approval: struct { server: []const u8, tool: []const u8, args: []const u8 },
+    approval: struct { title: []const u8, detail: []const u8 },
+    /// A command wrote something or ended.
+    shells,
     /// A finished message to keep.
     message: history.Message,
     /// Background work (not a turn) finished.

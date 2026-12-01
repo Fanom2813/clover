@@ -7,6 +7,7 @@ const widgets = @import("widgets.zig");
 const anim = @import("anim.zig");
 const markdown = @import("markdown.zig");
 const composer = @import("composer.zig");
+const commands = @import("commands.zig");
 const history = @import("../core/history.zig");
 const app_mod = @import("../app.zig");
 const util = @import("../core/util.zig");
@@ -41,6 +42,7 @@ fn empty(c: *ui.Context, app: *App) void {
     }
     const wrap = ui.div(c).column().wFull().maxW(column_width).gap(8);
     defer wrap.end();
+    commands.view(c, app);
     notices(c, app);
     composer.view(c, app, false);
 }
@@ -214,6 +216,7 @@ pub fn bottom(c: *ui.Context, app: *App, compact: bool) void {
     defer d.end();
     const lane = ui.div(c).column().wFull().maxW(column_width).gap(8);
     defer lane.end();
+    commands.view(c, app);
     notices(c, app);
     composer.view(c, app, compact);
 }
@@ -227,16 +230,16 @@ fn notices(c: *ui.Context, app: *App) void {
         defer box.end();
         anim.enter(c, box, 10);
         ui.text(c, "APPROVAL NEEDED", .{ .size = 11, .weight = .semibold, .color = x.warning, .tracking = 0.6 });
-        ui.text(c, c.print("{s} wants to run {s}", .{ p.server, p.tool }), .{ .size = 13, .weight = .medium, .wrap = true });
+        ui.text(c, p.title, .{ .size = 13, .weight = .medium, .wrap = true });
         {
             const args = ui.div(c).column().wFull().maxH(140).scrollY();
             defer args.end();
-            ui.text(c, util.clip(p.args, 4000), .{ .size = 12, .family = theme.mono, .mono = true, .color = th.muted, .wrap = true });
+            ui.text(c, util.clip(p.detail, 4000), .{ .size = 12, .family = theme.mono, .mono = true, .color = th.muted, .wrap = true });
         }
         const row = ui.div(c).row().gap(8).wFull().justifyEnd();
         defer row.end();
         if (widgets.button(c, "Decline", .danger)) app.decide(.deny);
-        if (widgets.button(c, "Allow until quit", .secondary)) app.decide(.always);
+        if (widgets.button(c, "Allow for session", .secondary)) app.decide(.always);
         if (widgets.button(c, "Allow once", .primary)) app.decide(.once);
     }
     if (app.engine.busy() and app.stream.notice.items.len > 0) {

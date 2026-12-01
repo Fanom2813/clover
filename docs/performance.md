@@ -156,3 +156,8 @@ not measured.
 Startup is the largest remaining cost. Not yet tried: a precompiled Metal
 library, and profiling GPU frame time and memory while scrolling in the real
 window.
+
+## Coding tools
+
+Coding tools (2026-12-01, macOS x86_64, `-Doptimize=small`): the binary grew
+4,652,177 → 4,685,025 bytes (+32 KB). Memory and speed were not measured.

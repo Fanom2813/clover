@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run all tests");
     const shots = b.option(bool, "shots", "Rerun tests so CLOVER_SHOTS pictures are written") orelse false;
-    for ([_][]const u8{ "src/tests.zig", "src/ui_tests.zig" }) |root| {
+    for ([_][]const u8{ "src/tests.zig", "src/ui_tests.zig", "src/agent_tests.zig" }) |root| {
         const m = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,

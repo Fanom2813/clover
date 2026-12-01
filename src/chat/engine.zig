@@ -15,6 +15,9 @@ const limits = @import("../providers/limits.zig");
 const skills = @import("../skills/skills.zig");
 const events = @import("events.zig");
 const tools = @import("tools.zig");
+const coding = @import("../agent/coding.zig");
+const edits = @import("../agent/edits.zig");
+const Shells = @import("../agent/shells.zig").Shells;
 
 pub const Endpoint = struct {
     id: []const u8,
@@ -33,11 +36,14 @@ pub const Job = struct {
     mcp: []const config.McpServer = &.{},
     skills: []const skills.Skill = &.{},
     effort: []const u8 = "",
+    /// Where the coding tools work; empty offers none.
+    folder: []const u8 = "",
+    mode: config.Mode = .supervised,
 };
 
 pub const Decision = enum(u8) { pending, once, always, deny };
 
-const max_rounds = 12;
+const max_rounds = 50;
 
 pub const Engine = struct {
     gpa: std.mem.Allocator,
@@ -46,6 +52,11 @@ pub const Engine = struct {
     ledger: *usage.Ledger,
     pool: *tools.Pool,
     queue: *events.Queue,
+    shells: ?*Shells = null,
+    /// The user asked for the command being waited on to carry on alone.
+    to_background: std.atomic.Value(bool) = .init(false),
+    /// The command the turn is waiting on, or 0.
+    waiting_on: std.atomic.Value(u32) = .init(0),
     thread: ?std.Thread = null,
     running: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -109,6 +120,7 @@ pub const Engine = struct {
         try messages.appendSlice(a, job.messages);
 
         var set: tools.Set = .{};
+        if (job.folder.len > 0 and e.shells != null) try tools.addCoding(&set, a);
         try tools.addSkills(&set, a, job.skills);
         for (job.mcp) |server| e.pool.addTools(&set, a, server) catch |x|
             e.notice("MCP server {s}: {s}", .{ server.name, describe(x) });
@@ -353,15 +365,13 @@ pub const Engine = struct {
 
     const ToolResult = struct { text: []const u8 };
 
-    fn approve(e: *Engine, server: []const u8, tool: []const u8, args: []const u8) !bool {
-        const a = e.job_arena.allocator();
-        // "Allow for this session" is for the same tool on the same server.
-        const key = try std.fmt.allocPrint(a, "{s}\x00{s}", .{ server, tool });
+    /// Asks the user, unless `key` was already allowed for this session.
+    fn approve(e: *Engine, key: []const u8, title: []const u8, detail: []const u8) !bool {
         for (e.allowed.items) |k| if (std.mem.eql(u8, k, key)) return true;
         e.decided.reset();
         e.decision.store(.pending, .release);
         if (e.cancel.load(.acquire)) return false;
-        e.queue.push(.{ .approval = .{ .server = server, .tool = tool, .args = args } });
+        e.queue.push(.{ .approval = .{ .title = title, .detail = detail } });
         e.decided.waitUncancelable(e.io);
         switch (e.decision.load(.acquire)) {
             .once => return true,
@@ -373,13 +383,92 @@ pub const Engine = struct {
         }
     }
 
+    /// For tools from outside Clover, whose effects it cannot know.
+    fn approveExternal(e: *Engine, job: Job, source: []const u8, tool: []const u8, args: []const u8) !bool {
+        if (job.mode == .full_access) return true;
+        const a = e.job_arena.allocator();
+        // "Allow for this session" is for the same tool on the same source.
+        const key = try std.fmt.allocPrint(a, "tool\x00{s}\x00{s}", .{ source, tool });
+        return e.approve(key, try std.fmt.allocPrint(a, "{s} wants to run {s}", .{ source, tool }), args);
+    }
+
+    fn runCoding(e: *Engine, a: std.mem.Allocator, job: Job, kind: coding.Kind, raw: []const u8) ![]const u8 {
+        const procs = e.shells orelse return "Commands are not available.";
+        const args = util.fromJson(coding.Args, a, raw) catch return "The arguments were not understood.";
+        var target: ?edits.Resolved = null;
+        switch (kind) {
+            .read_file, .write_file, .edit_file => target = edits.resolve(a, e.io, job.folder, args.path) catch |x| return failedWith(a, x),
+            else => {},
+        }
+        if (kind == .bash and args.command.len == 0) return "No command was given.";
+        if (kind == .write_file and args.content == null) return "No content was given.";
+        if (kind == .edit_file and args.new == null) return "No `new` text was given.";
+        if (try coding.ask(a, job.mode, kind, args, target)) |q| {
+            if (!try e.approve(q.key, q.title, q.detail)) return "The user did not allow this.";
+        }
+        switch (kind) {
+            .read_file => return edits.read(a, e.io, target.?.path, args.offset, args.limit) catch |x| failedWith(a, x),
+            .write_file => {
+                edits.write(e.io, target.?.path, args.content.?) catch |x| return failedWith(a, x);
+                return std.fmt.allocPrint(a, "Wrote {d} bytes to {s}.", .{ args.content.?.len, target.?.path });
+            },
+            .edit_file => {
+                const n = edits.edit(a, e.io, target.?.path, args.old, args.new.?, args.replace_all) catch |x| return failedWith(a, x);
+                return std.fmt.allocPrint(a, "Replaced {d} in {s}.", .{ n, target.?.path });
+            },
+            .bash => return e.command(a, job, procs, args),
+            .bash_output => {
+                var left = @as(u32, @min(args.wait, coding.max_timeout_s)) * 10;
+                while (left > 0 and !e.cancel.load(.acquire) and !procs.wait(args.id, 100)) left -= 1;
+                const i = try procs.info(a, args.id, 16 * 1024) orelse return "There is no command with that id.";
+                return coding.report(a, i);
+            },
+            .bash_stop => return if (procs.stop(args.id)) "Stopped." else "There is no command with that id.",
+        }
+    }
+
+    fn failedWith(a: std.mem.Allocator, x: anyerror) []const u8 {
+        return std.fmt.allocPrint(a, "Failed: {s}.", .{coding.explain(x)}) catch "Failed.";
+    }
+
+    /// Runs a command and waits, until it ends, the turn is stopped, or it
+    /// is left in the background (asked for, or its time is up).
+    fn command(e: *Engine, a: std.mem.Allocator, job: Job, procs: *Shells, args: coding.Args) ![]const u8 {
+        const id = procs.start(args.command, job.folder, args.background) catch |x| return failedWith(a, x);
+        if (args.background) return std.fmt.allocPrint(a, "Command {d} started in the background. Read it with bash_output.", .{id});
+        const seconds: u32 = if (args.timeout == 0) coding.default_timeout_s else @min(args.timeout, coding.max_timeout_s);
+        var left: u32 = seconds * 20;
+        e.to_background.store(false, .release);
+        e.waiting_on.store(id, .release);
+        defer e.waiting_on.store(0, .release);
+        e.queue.push(.shells);
+        while (!procs.wait(id, 50)) : (left -|= 1) {
+            if (e.cancel.load(.acquire)) {
+                _ = procs.stop(id);
+                if (procs.wait(id, 2000)) break;
+                // Something it started left its group and holds the output.
+                procs.detach(id);
+                return "The command was told to stop but has not ended.";
+            }
+            const asked = e.to_background.swap(false, .acq_rel);
+            if (!asked and left > 0) continue;
+            procs.detach(id);
+            const i = (try procs.info(a, id, 4096)).?;
+            return std.fmt.allocPrint(a, "{s}\n{s} It carries on as background command {d}; read it with bash_output.", .{ try coding.report(a, i), if (asked) "The user moved it to the background." else "It passed its time limit.", id });
+        }
+        const text = try coding.report(a, (try procs.info(a, id, 16 * 1024)).?);
+        procs.remove(id);
+        return text;
+    }
+
     fn runTool(e: *Engine, a: std.mem.Allocator, job: Job, set: *const tools.Set, c: history.ToolCall) !ToolResult {
         const target = set.find(c.name) orelse return .{ .text = "There is no such tool." };
         if (e.cancel.load(.acquire)) return .{ .text = "Cancelled by the user." };
         const denied: ToolResult = .{ .text = "The user did not allow this tool to run." };
         switch (target) {
+            .coding => |kind| return .{ .text = try e.runCoding(a, job, kind, c.arguments) },
             .mcp => |m| {
-                if (!try e.approve(m.client.name, m.tool, c.arguments)) return denied;
+                if (!try e.approveExternal(job, m.client.name, m.tool, c.arguments)) return denied;
                 e.notice("Running {s} on {s}…", .{ m.tool, m.client.name });
                 const r = m.client.call(a, m.tool, c.arguments) catch |x| {
                     const why = try std.fmt.allocPrint(a, "The tool failed: {s} {s}", .{ describe(x), m.client.err });
@@ -395,7 +484,7 @@ pub const Engine = struct {
                     if (std.mem.eql(u8, s.name, args.name)) break s;
                 } else return .{ .text = "There is no such skill." };
                 if (target == .run_skill_script) {
-                    if (!try e.approve(skill.name, args.script, c.arguments)) return denied;
+                    if (!try e.approveExternal(job, skill.name, args.script, c.arguments)) return denied;
                     const r = skills.run(a, e.io, skill, args.script, args.args) catch |x| return .{ .text = try std.fmt.allocPrint(a, "The script could not run: {s}", .{@errorName(x)}) };
                     return .{ .text = try std.fmt.allocPrint(a, "{s}{s}", .{ if (r.failed) "The script failed.\n" else "", r.text }) };
                 }

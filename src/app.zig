@@ -17,13 +17,14 @@ const skills = @import("skills/skills.zig");
 const attach = @import("core/attach.zig");
 const Speech = @import("speech/speech.zig").Speech;
 const tasks = @import("tasks.zig");
+const Shells = @import("agent/shells.zig").Shells;
 
 pub const View = enum { chat, providers, usage, mcp, skills, agents, settings };
 
 /// How many of a long conversation's messages are drawn at once.
 pub const shown_step = 40;
 
-pub const Approval = struct { server: []u8, tool: []u8, args: []u8 };
+pub const Approval = struct { title: []u8, detail: []u8 };
 
 pub const Stream = struct {
     content: std.ArrayList(u8) = .empty,
@@ -63,6 +64,7 @@ pub const App = struct {
     pool: tools.Pool,
     queue: events.Queue,
     engine: engine.Engine,
+    shells: Shells,
     tasks: tasks.Tasks,
 
     /// Redraws every window (set by the host; nothing in tests).
@@ -131,6 +133,7 @@ pub const App = struct {
             .pool = .{ .gpa = gpa, .io = io, .environ = environ },
             .queue = .{ .gpa = gpa, .io = io, .wake = noWake, .wake_ctx = a },
             .engine = undefined,
+            .shells = .{ .gpa = gpa, .io = io, .environ = environ },
             .tasks = .{ .gpa = gpa, .io = io },
             .chats_arena = .init(gpa),
             .skills_arena = .init(gpa),
@@ -138,7 +141,9 @@ pub const App = struct {
             .attach_arena = .init(gpa),
             .speech = .init(gpa, io, environ, root, speechWake, a),
         };
-        a.engine = .{ .gpa = gpa, .io = io, .router = &a.route, .ledger = &a.ledger, .pool = &a.pool, .queue = &a.queue };
+        a.engine = .{ .gpa = gpa, .io = io, .router = &a.route, .ledger = &a.ledger, .pool = &a.pool, .queue = &a.queue, .shells = &a.shells };
+        a.shells.changed = shellsChanged;
+        a.shells.changed_ctx = a;
         a.tasks.queue = &a.queue;
         a.reloadChats();
         a.reloadSkills();
@@ -149,6 +154,7 @@ pub const App = struct {
     pub fn destroy(a: *App) void {
         a.speech.deinit();
         a.engine.deinit();
+        a.shells.deinit();
         a.tasks.wait();
         // Whatever the threads still said is dropped.
         var left = a.queue.take();
@@ -191,6 +197,12 @@ pub const App = struct {
     }
 
     fn noWake(_: *anyopaque) void {}
+
+    /// From a command's thread.
+    fn shellsChanged(p: *anyopaque) void {
+        const a: *App = @ptrCast(@alignCast(p));
+        a.queue.push(.shells);
+    }
     fn noRedraw(_: *App) void {}
 
     pub fn setBanner(a: *App, text: []const u8) void {
@@ -363,6 +375,13 @@ pub const App = struct {
         secrets.delete(a.gpa, registry.secretAccount(&buf, id)) catch |e| return a.setBanner(secrets.explain(e));
         a.rememberKey(id, false);
         a.route.reset(id);
+    }
+
+    /// Opens a project folder for the coding tools, or none ("").
+    pub fn setFolder(a: *App, path: []const u8) void {
+        var v = a.cfg.value;
+        v.folder = path;
+        a.cfg.commit(v) catch |e| a.failed("Could not save", e);
     }
 
     pub fn enableProvider(a: *App, id: []const u8, on: bool) void {
@@ -552,8 +571,20 @@ pub const App = struct {
             for (offered.items) |s| try system.print(al, "\n- {s}: {s}", .{ s.name, util.clip(s.description, 200) });
         }
 
+        var folder = a.cfg.value.folder;
+        if (!use_tools) folder = "";
+        if (folder.len > 0) {
+            if (std.Io.Dir.cwd().statFile(a.io, folder, .{})) |_| {} else |_| folder = "";
+        }
+        if (folder.len > 0) {
+            try system.print(al, "\n\nYou can work in the project folder {s} with the bash, read_file, write_file and edit_file tools. Paths are relative to it.", .{folder});
+            const running = try a.shells.list(al, 0);
+            for (running) |s| if (s.background) try system.print(al, "\nBackground command {d} ({s}): {s}", .{ s.id, @tagName(s.state), util.clip(s.command, 200) });
+        }
+
         a.stream.clear(a.gpa);
         a.banner.clearRetainingCapacity();
+        if (use_tools and a.cfg.value.folder.len > 0 and folder.len == 0) a.setBanner("The project folder is gone, so this answer has no file or command tools.");
         a.live_len = @min(conv.id.len, a.live_id.len);
         @memcpy(a.live_id[0..a.live_len], conv.id[0..a.live_len]);
         try a.engine.start(.{
@@ -565,6 +596,8 @@ pub const App = struct {
             .mcp = servers.items,
             .skills = if (use_tools) offered.items else &.{},
             .effort = a.cfg.value.effort,
+            .folder = folder,
+            .mode = a.cfg.value.mode,
         });
     }
 
@@ -582,9 +615,8 @@ pub const App = struct {
 
     fn clearApproval(a: *App) void {
         if (a.approval) |p| {
-            a.gpa.free(p.server);
-            a.gpa.free(p.tool);
-            a.gpa.free(p.args);
+            a.gpa.free(p.title);
+            a.gpa.free(p.detail);
         }
         a.approval = null;
     }
@@ -636,11 +668,11 @@ pub const App = struct {
                 .notice => |t| replace(a.gpa, &a.stream.notice, t),
                 .approval => |p| {
                     a.clearApproval();
-                    const server = a.gpa.dupe(u8, p.server) catch continue;
-                    const tool = a.gpa.dupe(u8, p.tool) catch continue;
-                    const args = a.gpa.dupe(u8, p.args) catch continue;
-                    a.approval = .{ .server = server, .tool = tool, .args = args };
+                    const title = a.gpa.dupe(u8, p.title) catch continue;
+                    const detail = a.gpa.dupe(u8, p.detail) catch continue;
+                    a.approval = .{ .title = title, .detail = detail };
                 },
+                .shells => a.shells.dirty.store(false, .release),
                 .message => |m| {
                     a.keep(m) catch |e| a.failed("Could not save the answer", e);
                     if (m.role == .assistant) {

@@ -45,6 +45,8 @@ pub const Agent = struct {
 
 pub const Strategy = enum { priority, round_robin };
 pub const Appearance = enum { system, light, dark };
+/// What the model may do in the project folder without asking.
+pub const Mode = enum { supervised, accept_edits, full_access };
 
 pub const Config = struct {
     /// In rotation order: the first healthy one answers.
@@ -72,6 +74,9 @@ pub const Config = struct {
     /// The online service's address and model. Its key is in the store.
     speech_url: []const u8 = "",
     speech_online_model: []const u8 = "",
+    /// The project folder the coding tools work in; empty offers none.
+    folder: []const u8 = "",
+    mode: Mode = .supervised,
 };
 
 pub const file_name = "config.json";

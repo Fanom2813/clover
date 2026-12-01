@@ -5,6 +5,7 @@ const mcp = @import("../mcp/client.zig");
 const skills = @import("../skills/skills.zig");
 const openai = @import("../providers/openai.zig");
 const config = @import("../core/config.zig");
+const coding = @import("../agent/coding.zig");
 const secrets = @import("../core/secrets.zig");
 const util = @import("../core/util.zig");
 
@@ -13,6 +14,7 @@ pub const Target = union(enum) {
     use_skill,
     read_skill_file,
     run_skill_script,
+    coding: coding.Kind,
 };
 
 pub const Set = struct {
@@ -45,6 +47,10 @@ pub fn addSkills(set: *Set, a: std.mem.Allocator, available: []const skills.Skil
     try set.add(a, .{ .name = "use_skill", .description = "Load a skill's full instructions before doing a task it covers.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}" }, .use_skill);
     try set.add(a, .{ .name = "read_skill_file", .description = "Read a file that a skill's instructions refer to.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"name\",\"path\"]}" }, .read_skill_file);
     try set.add(a, .{ .name = "run_skill_script", .description = "Run a script that ships with a skill. The user is asked first.", .schema = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"script\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"name\",\"script\"]}" }, .run_skill_script);
+}
+
+pub fn addCoding(set: *Set, a: std.mem.Allocator) !void {
+    for (coding.definitions) |d| try set.add(a, d.tool, .{ .coding = d.kind });
 }
 
 /// Connected servers, kept until their settings change.

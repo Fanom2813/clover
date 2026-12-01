@@ -18,6 +18,38 @@
   third-party servers.
 - **Accessibility**: custom buttons are labelled; VoiceOver was not tried.
 
+## Coding tools: limits to revisit
+
+Recorded 2026-12-01. Tick one off when it is built or checked.
+
+Safety
+- [ ] No sandbox: an allowed command can do anything you can, network included.
+- [ ] Command output, secrets in it included, is saved in the chat file and sent
+  to the provider.
+- [ ] *Full access* also skips approval for MCP tools and skill scripts.
+
+Features
+- [ ] No plan mode.
+- [ ] No *Auto* mode (T3's relies on the provider judging each action).
+- [ ] No list of read-only commands: *Supervised* asks about every command.
+- [ ] No diff view or undo of file changes.
+- [ ] One project folder for the whole app, not one per chat.
+- [ ] The model is not woken when a background command ends; it is told on your
+  next prompt.
+- [ ] A mode change applies from the next prompt, not the running turn.
+- [ ] The compact (tray) chat has no folder or mode picker.
+
+Platforms
+- [ ] Windows: Stop ends `cmd.exe` but not what it started, and error output is
+  not captured.
+- [ ] Windows and Linux: the process code type-checks but has not run.
+
+Not verified
+- [ ] No real model has used the tools, only the mock provider.
+- [ ] Memory and speed with the tools were not measured (binary: +32 KB).
+- [ ] The folder, mode and command controls were seen only in offscreen
+  screenshots, not clicked in a real window.
+
 ## Not implemented
 
 - MCP: resources, prompts, sampling, and OAuth for remote servers (a bearer
@@ -36,6 +68,8 @@
 
 ## Known rough edges
 
+- A command that leaves its process group (`setsid`) survives Stop, and can
+  delay quitting while it holds the output open.
 - Stopping a turn while an MCP tool runs takes effect when the tool returns
   (at most 120 s); quitting waits for it too.
 - An answer's inline Markdown covers bold, italic and code only.
