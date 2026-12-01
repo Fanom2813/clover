@@ -1,0 +1,97 @@
+//! What the generating thread tells the UI. Each event owns its strings.
+const std = @import("std");
+const history = @import("../core/history.zig");
+
+pub const TaskKind = enum { discover, account, sign_in, probe };
+
+pub const Event = union(enum) {
+    /// A request went out to this provider and model.
+    started: struct { provider: []const u8, model: []const u8 },
+    content: []const u8,
+    reasoning: []const u8,
+    /// Something worth showing: a failover, a wait.
+    notice: []const u8,
+    /// A tool wants to run; answered with `Engine.decide`.
+    approval: struct { server: []const u8, tool: []const u8, args: []const u8 },
+    /// A finished message to keep.
+    message: history.Message,
+    /// Background work (not a turn) finished.
+    task: struct { kind: TaskKind, id: []const u8, ok: bool, text: []const u8 },
+    /// The turn ended; `err` is why, if it did not end well.
+    done: struct { err: []const u8 = "" },
+};
+
+pub const Owned = struct {
+    arena: std.heap.ArenaAllocator,
+    event: Event,
+};
+
+pub const Queue = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    items: std.ArrayList(Owned) = .empty,
+    /// Called from the pushing thread when the queue stops being empty.
+    wake: *const fn (*anyopaque) void,
+    wake_ctx: *anyopaque,
+
+    pub fn deinit(q: *Queue) void {
+        for (q.items.items) |*o| o.arena.deinit();
+        q.items.deinit(q.gpa);
+    }
+
+    pub fn push(q: *Queue, event: Event) void {
+        var arena: std.heap.ArenaAllocator = .init(q.gpa);
+        const copy = dupe(arena.allocator(), event) catch return arena.deinit();
+        q.mutex.lockUncancelable(q.io);
+        const was_empty = q.items.items.len == 0;
+        q.items.append(q.gpa, .{ .arena = arena, .event = copy }) catch {
+            q.mutex.unlock(q.io);
+            return arena.deinit();
+        };
+        q.mutex.unlock(q.io);
+        if (was_empty) q.wake(q.wake_ctx);
+    }
+
+    /// Takes everything queued; the caller frees each arena.
+    pub fn take(q: *Queue) std.ArrayList(Owned) {
+        q.mutex.lockUncancelable(q.io);
+        defer q.mutex.unlock(q.io);
+        const out = q.items;
+        q.items = .empty;
+        return out;
+    }
+};
+
+/// A deep copy of plain data: slices, structs and unions of them.
+pub fn dupe(a: std.mem.Allocator, value: anytype) !@TypeOf(value) {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size != .slice) @compileError("only slices can be copied");
+            const out = try a.alloc(p.child, value.len);
+            for (value, out) |v, *o| o.* = try dupe(a, v);
+            return out;
+        },
+        .@"struct" => |s| {
+            var out: T = undefined;
+            inline for (s.field_names) |f| @field(out, f) = try dupe(a, @field(value, f));
+            return out;
+        },
+        .@"union" => switch (value) {
+            inline else => |v, tag| return @unionInit(T, @tagName(tag), try dupe(a, v)),
+        },
+        .optional => return if (value) |v| try dupe(a, v) else null,
+        else => return value,
+    }
+}
+
+test "events are copied whole" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var text = [_]u8{ 'h', 'i' };
+    const e = try dupe(arena.allocator(), Event{ .message = .{ .role = .assistant, .content = &text, .calls = &.{.{ .id = "1", .name = "n", .arguments = &text }} } });
+    text[0] = 'x';
+    try std.testing.expectEqualStrings("hi", e.message.content);
+    try std.testing.expectEqualStrings("hi", e.message.calls[0].arguments);
+}

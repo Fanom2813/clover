@@ -1,0 +1,326 @@
+//! The OpenAI Chat Completions protocol, which every callable provider in the
+//! catalog speaks: building requests and reading streamed answers.
+const std = @import("std");
+const history = @import("../core/history.zig");
+const util = @import("../core/util.zig");
+
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    /// The tool's JSON Schema, as JSON.
+    schema: []const u8 = "{\"type\":\"object\",\"properties\":{}}",
+};
+
+pub const Request = struct {
+    model: []const u8,
+    system: []const u8 = "",
+    messages: []const history.Message,
+    tools: []const Tool = &.{},
+    /// Ask for token usage in the stream (not every provider accepts it).
+    usage: bool = true,
+};
+
+pub fn body(gpa: std.mem.Allocator, req: Request) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var w: std.json.Stringify = .{ .writer = &out.writer };
+    try w.beginObject();
+    try field(&w, "model", req.model);
+    try field(&w, "stream", true);
+    if (req.usage) {
+        try w.objectField("stream_options");
+        try w.write(.{ .include_usage = true });
+    }
+    try w.objectField("messages");
+    try w.beginArray();
+    if (req.system.len > 0) try w.write(.{ .role = "system", .content = req.system });
+    for (req.messages, 0..) |m, i| {
+        // A failed or empty turn is not part of what the model said.
+        if (m.failed) continue;
+        switch (m.role) {
+            .user => try w.write(.{ .role = "user", .content = m.content }),
+            .tool => if (answers(req.messages, i)) try w.write(.{ .role = "tool", .tool_call_id = m.call_id, .content = m.content }),
+            .assistant => {
+                // Calls without every result would be refused by the API.
+                const calls = if (complete(req.messages, i)) m.calls else &.{};
+                if (m.content.len == 0 and calls.len == 0) continue;
+                try w.beginObject();
+                try field(&w, "role", "assistant");
+                try field(&w, "content", m.content);
+                if (calls.len > 0) {
+                    try w.objectField("tool_calls");
+                    try w.beginArray();
+                    for (calls) |c| try w.write(.{ .id = c.id, .type = "function", .function = .{ .name = c.name, .arguments = c.arguments } });
+                    try w.endArray();
+                }
+                try w.endObject();
+            },
+        }
+    }
+    try w.endArray();
+    if (req.tools.len > 0) {
+        try w.objectField("tools");
+        try w.beginArray();
+        for (req.tools) |t| {
+            try w.beginObject();
+            try field(&w, "type", "function");
+            try w.objectField("function");
+            try w.beginObject();
+            try field(&w, "name", t.name);
+            try field(&w, "description", util.clip(t.description, 1024));
+            try w.objectField("parameters");
+            try w.print("{s}", .{t.schema});
+            try w.endObject();
+            try w.endObject();
+        }
+        try w.endArray();
+    }
+    try w.endObject();
+    return out.toOwnedSlice();
+}
+
+fn field(w: *std.json.Stringify, name: []const u8, value: anytype) !void {
+    try w.objectField(name);
+    try w.write(value);
+}
+
+/// Whether every call of the assistant message at `i` has a result after it.
+fn complete(messages: []const history.Message, i: usize) bool {
+    outer: for (messages[i].calls) |c| {
+        for (messages[i + 1 ..]) |m| {
+            if (m.role != .tool) break;
+            if (std.mem.eql(u8, m.call_id, c.id)) continue :outer;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn answers(messages: []const history.Message, i: usize) bool {
+    var j = i;
+    while (j > 0) {
+        j -= 1;
+        if (messages[j].role == .tool) continue;
+        return messages[j].role == .assistant and !messages[j].failed and complete(messages, j);
+    }
+    return false;
+}
+
+const Chunk = struct {
+    choices: ?[]const Choice = null,
+    usage: ?Usage = null,
+    x_groq: ?struct { usage: ?Usage = null } = null,
+    @"error": ?std.json.Value = null,
+    model: ?[]const u8 = null,
+
+    const Choice = struct {
+        delta: ?Delta = null,
+        message: ?Delta = null,
+        finish_reason: ?[]const u8 = null,
+    };
+    const Delta = struct {
+        content: ?std.json.Value = null,
+        reasoning_content: ?[]const u8 = null,
+        reasoning: ?[]const u8 = null,
+        tool_calls: ?[]const CallDelta = null,
+    };
+    const CallDelta = struct {
+        index: ?u32 = null,
+        id: ?[]const u8 = null,
+        function: ?struct { name: ?[]const u8 = null, arguments: ?[]const u8 = null } = null,
+    };
+    const Usage = struct { prompt_tokens: ?u64 = null, completion_tokens: ?u64 = null };
+};
+
+const PendingCall = struct {
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    args: std.ArrayList(u8) = .empty,
+};
+
+/// An answer being put together from its chunks.
+pub const Answer = struct {
+    arena: std.heap.ArenaAllocator,
+    /// For one chunk's parse, reset after each: memory does not grow with
+    /// the number of chunks.
+    scratch: std.heap.ArenaAllocator,
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    pending: std.ArrayList(PendingCall) = .empty,
+    tokens_in: ?u64 = null,
+    tokens_out: ?u64 = null,
+    finished: bool = false,
+    /// The provider's words, when the stream carried an error.
+    err: []const u8 = "",
+
+    pub const Piece = struct { content: []const u8 = "", reasoning: []const u8 = "" };
+
+    pub fn init(gpa: std.mem.Allocator) Answer {
+        return .{ .arena = .init(gpa), .scratch = .init(gpa) };
+    }
+
+    pub fn deinit(a: *Answer) void {
+        a.scratch.deinit();
+        a.arena.deinit();
+    }
+
+    pub fn empty(a: *const Answer) bool {
+        return a.content.items.len == 0 and a.pending.items.len == 0 and a.reasoning.items.len == 0;
+    }
+
+    /// Takes one event's data and returns the text it added.
+    pub fn event(a: *Answer, data: []const u8) !Piece {
+        if (std.mem.eql(u8, data, "[DONE]")) {
+            a.finished = true;
+            return .{};
+        }
+        _ = a.scratch.reset(.retain_capacity);
+        const al = a.arena.allocator();
+        const chunk = util.fromJson(Chunk, a.scratch.allocator(), data) catch return .{};
+        if (chunk.@"error") |e| if (e != .null) {
+            a.err = try al.dupe(u8, errorText(e));
+            return error.ProviderError;
+        };
+        if (chunk.usage orelse if (chunk.x_groq) |g| g.usage else null) |u| {
+            if (u.prompt_tokens) |n| a.tokens_in = n;
+            if (u.completion_tokens) |n| a.tokens_out = n;
+        }
+        const choices = chunk.choices orelse return .{};
+        if (choices.len == 0) return .{};
+        if (choices[0].finish_reason != null) a.finished = true;
+        const delta = choices[0].delta orelse choices[0].message orelse return .{};
+        var piece: Piece = .{};
+        if (delta.content) |c| if (c == .string and c.string.len > 0) {
+            const at = a.content.items.len;
+            try a.content.appendSlice(al, c.string);
+            piece.content = a.content.items[at..];
+        };
+        if (delta.reasoning_content orelse delta.reasoning) |r| if (r.len > 0) {
+            const at = a.reasoning.items.len;
+            try a.reasoning.appendSlice(al, r);
+            piece.reasoning = a.reasoning.items[at..];
+        };
+        if (delta.tool_calls) |deltas| for (deltas, 0..) |c, i| {
+            const index = c.index orelse i;
+            if (index >= 64) return error.ProviderError;
+            while (a.pending.items.len <= index) try a.pending.append(al, .{});
+            const p = &a.pending.items[index];
+            if (c.id) |id| if (p.id.items.len == 0) try p.id.appendSlice(al, id);
+            if (c.function) |f| {
+                if (f.name) |n| if (p.name.items.len == 0) try p.name.appendSlice(al, n);
+                if (f.arguments) |s| try p.args.appendSlice(al, s);
+            }
+        };
+        return piece;
+    }
+
+    /// The tool calls asked for, in the answer's memory.
+    pub fn calls(a: *Answer) ![]history.ToolCall {
+        const al = a.arena.allocator();
+        var out: std.ArrayList(history.ToolCall) = .empty;
+        for (a.pending.items, 0..) |p, i| {
+            if (p.name.items.len == 0) continue;
+            try out.append(al, .{
+                .id = if (p.id.items.len > 0) p.id.items else try std.fmt.allocPrint(al, "call_{d}", .{i}),
+                .name = p.name.items,
+                .arguments = if (p.args.items.len > 0) p.args.items else "{}",
+            });
+        }
+        return out.items;
+    }
+};
+
+fn errorText(v: std.json.Value) []const u8 {
+    switch (v) {
+        .string => |s| return s,
+        .object => |o| if (o.get("message")) |m| if (m == .string) return m.string,
+        else => {},
+    }
+    return "the provider reported an error";
+}
+
+/// The message in an error response's body, whatever its shape.
+pub fn errorMessage(arena: std.mem.Allocator, response: []const u8) []const u8 {
+    var v = std.json.parseFromSliceLeaky(std.json.Value, arena, response, .{}) catch return util.clip(std.mem.trim(u8, response, " \r\n"), 300);
+    if (v == .array and v.array.items.len > 0) v = v.array.items[0];
+    if (v == .object) {
+        if (v.object.get("error")) |e| return util.clip(errorText(e), 300);
+        for ([_][]const u8{ "message", "detail" }) |k| if (v.object.get(k)) |m| if (m == .string) return util.clip(m.string, 300);
+    }
+    return util.clip(response, 300);
+}
+
+/// The model ids in a `/models` response.
+pub fn modelIds(arena: std.mem.Allocator, response: []const u8) ![]const []const u8 {
+    const Item = struct { id: ?[]const u8 = null, name: ?[]const u8 = null };
+    const List = struct { data: ?[]const Item = null, models: ?[]const Item = null };
+    const items = if (response.len > 0 and response[0] == '[')
+        try util.fromJson([]const Item, arena, response)
+    else blk: {
+        const l = try util.fromJson(List, arena, response);
+        break :blk l.data orelse l.models orelse return error.NoModels;
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    for (items) |m| {
+        var id = m.id orelse m.name orelse continue;
+        // Google lists "models/<id>".
+        if (std.mem.startsWith(u8, id, "models/")) id = id["models/".len..];
+        if (id.len == 0 or id.len > 160) continue;
+        try out.append(arena, id);
+        if (out.items.len == 2000) break;
+    }
+    return out.items;
+}
+
+test "a streamed answer with text, reasoning, usage and a split tool call" {
+    var a: Answer = .init(std.testing.allocator);
+    defer a.deinit();
+    _ = try a.event("{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"hm\"}}]}");
+    const p = try a.event("{\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}");
+    try std.testing.expectEqualStrings("Hel", p.content);
+    _ = try a.event("{\"choices\":[{\"delta\":{\"content\":\"lo\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}");
+    _ = try a.event("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}");
+    _ = try a.event("{\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}");
+    try std.testing.expect(a.finished);
+    try std.testing.expectEqualStrings("Hello", a.content.items);
+    try std.testing.expectEqualStrings("hm", a.reasoning.items);
+    try std.testing.expectEqual(4, a.tokens_in.?);
+    const calls = try a.calls();
+    try std.testing.expectEqualStrings("{\"x\":1}", calls[0].arguments);
+    try std.testing.expectError(error.ProviderError, a.event("{\"error\":{\"message\":\"boom\"}}"));
+    try std.testing.expectEqualStrings("boom", a.err);
+}
+
+test "request body escapes text and drops unanswered tool calls" {
+    const gpa = std.testing.allocator;
+    const call = [_]history.ToolCall{.{ .id = "c1", .name = "f", .arguments = "{}" }};
+    const bytes = try body(gpa, .{ .model = "m", .system = "s", .messages = &.{
+        .{ .role = .user, .content = "q\"\n" },
+        .{ .role = .assistant, .calls = &call },
+        .{ .role = .user, .content = "again" },
+        .{ .role = .assistant, .content = "x", .calls = &call },
+        .{ .role = .tool, .call_id = "c1", .content = "r" },
+        .{ .role = .assistant, .content = "bad", .failed = true },
+    }, .tools = &.{.{ .name = "f", .schema = "{\"type\":\"object\"}" }} });
+    defer gpa.free(bytes);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{});
+    const msgs = v.object.get("messages").?.array.items;
+    try std.testing.expectEqual(5, msgs.len);
+    try std.testing.expectEqualStrings("q\"\n", msgs[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("tool", msgs[4].object.get("role").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "bad") == null);
+}
+
+test "error and model list shapes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("no", errorMessage(a, "[{\"error\":{\"message\":\"no\"}}]"));
+    try std.testing.expectEqualStrings("d", errorMessage(a, "{\"detail\":\"d\"}"));
+    try std.testing.expectEqualStrings("plain", errorMessage(a, "plain\n"));
+    const ids = try modelIds(a, "{\"data\":[{\"id\":\"models/g\"},{\"id\":\"b\"}]}");
+    try std.testing.expectEqualStrings("g", ids[0]);
+    try std.testing.expectEqual(2, ids.len);
+}

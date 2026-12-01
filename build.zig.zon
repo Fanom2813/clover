@@ -1,0 +1,13 @@
+.{
+    .name = .clover,
+    .fingerprint = 0xf6d83a5e9899b202,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .nanoui = .{
+            .url = "git+https://github.com/justrach/nanoui?ref=v0.14.13#29bd2f37b347a8cc9f81b0c38b52580d73eeb92c",
+            .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "data", "LICENSE" },
+}

@@ -1,0 +1,69 @@
+# Architecture and decisions
+
+## Layout
+
+```
+src/main.zig        windows, tray, wake-ups from other threads
+src/app.zig         application state and actions (no drawing)
+src/tasks.zig       background work: model discovery, sign-in, MCP test
+src/ui/             views only; they call App
+src/chat/           one turn on its own thread: rotate, stream, run tools
+src/core/           config, history, usage, router, registry, HTTP, secrets, OAuth
+src/providers/      the wire protocol and rate-limit headers
+src/mcp/ src/skills/
+src/platform/       Keychain, Credential Manager, Secret Service
+src/catalog/        the provider database compiled in (generated)
+```
+
+Dependencies point downwards: `ui` → `app` → `chat` → `core`. Everything below
+`ui` is tested without a window.
+
+## Threads
+
+The UI thread owns all application state. A turn runs on one thread with a copy
+of what it needs; it talks back only through `chat/events.zig`'s queue, whose
+first item wakes the main loop. The router and usage ledger, read by both, have
+locks. One turn runs at a time, shared by the main window and the tray chat.
+
+## Decisions
+
+| Choice | Over | Why |
+|---|---|---|
+| Zig 0.17 + nanoui | — | Required by the project (`AGENTS.md`). nanoui draws native UI with Metal/CoreText, its CPU renderer on Windows, OpenGL on Linux. |
+| System libcurl / WinHTTP | `std.http.Client` | A minimal HTTPS program was 121 KB with libcurl loaded at run time against 498 KB with Zig's client, at similar memory. The system also brings proxies and its certificate store. |
+| JSON-lines files | SQLite | The data is a few documents and append-only chats. Appending a line needs no engine, adds no size and survives a torn write (that line only is lost). Chat titles are read from each file's first line; only the open chat is in memory. |
+| Provider catalog as `.zon` compiled in | JSON read at start | No parsing or heap at start; searching 138 providers takes microseconds. |
+| One OpenAI-compatible adapter | one per vendor | Every callable catalog entry speaks Chat Completions. Differences (error shapes, `stream_options`, tool refusal, quota headers) are handled in `src/providers/` and the engine. |
+| WebKit unlinked | nanoui's default | nanoui links it for optional web pages Clover never makes. `build.zig` removes it; `tools/bundle.sh` fails if it returns. |
+| `small` release builds | `fast` | 2.0 MB against 3.3 MB; see `performance.md`. |
+
+## Rotation
+
+Candidates are the connected providers in your order, each with up to three
+free chat models (or the one you chose). On `openrouter` and `kilo-code` only
+`:free` models are picked automatically.
+
+| Response | Effect |
+|---|---|
+| 401/403, or an "API key" error | provider blocked until its key changes |
+| 402 | provider rests 6 hours |
+| 429 | rests for `Retry-After`, else an increasing backoff |
+| 404/410, "model not found" | that model rests 1 hour |
+| 5xx, network | provider rests with backoff, up to 10 minutes |
+| other 400/413/422 | next candidate; no penalty |
+
+A provider whose headers said nothing is left is skipped until its reset. If an
+answer breaks off after text appeared, it is kept and marked in a notice, not
+silently regenerated elsewhere.
+
+## Security
+
+- Secrets are only in the OS store; there is no file fallback. Config holds
+  names, never values.
+- Requests go only to `https` (or `http` on loopback); redirects are not
+  followed; header values with line breaks are refused.
+- Provider error text is scrubbed of the key before display or storage.
+- MCP tools and skill scripts need approval (once, or for the tool until quit).
+  Servers are started without a shell; their stderr is discarded.
+- Skill file reads and scripts cannot leave the skill's folder, links included.
+- OAuth uses PKCE, a loopback listener and a `state` check.
