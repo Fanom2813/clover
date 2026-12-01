@@ -72,7 +72,19 @@ Not verified
   delay quitting while it holds the output open.
 - Stopping a turn while an MCP tool runs takes effect when the tool returns
   (at most 120 s); quitting waits for it too.
-- An answer's inline Markdown covers bold, italic and code only.
+- Inside an answer, blocks more than half a window out of view are not built
+  either, so screen readers do not see them until scrolled near. A long
+  answer's first frame still builds all of it.
+- Display equations are typeset by RaTeX; math inside a line of text becomes
+  Unicode (`π/3`, `x²`). Chemistry (`\ce`) is not built in. A formula RaTeX
+  panics on is shown as its source; a stack overflow or running out of memory
+  inside it would still close the app.
+- Building needs Rust (`cargo`, and `rustup target add` to cross-build); only
+  the macOS x86_64 build has been tried.
+- Diagrams (Mermaid) and code are shown as plain code, without highlighting.
+- A link cannot be clicked in the text: its address is listed under the block.
+  Images are not fetched, and raw HTML other than `<br>` is shown as text.
+- `\(…\)` inside an indented (unfenced) code block is rewritten as `$…$`.
 - A newly typed key stays in the text field's undo memory until the app quits.
 - Changing the tray setting needs a restart.
 - On this Intel Mac, nanoui's offscreen Metal capture produces blank pictures

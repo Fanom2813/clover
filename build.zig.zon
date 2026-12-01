@@ -8,6 +8,14 @@
             .url = "git+https://github.com/justrach/nanoui?ref=v0.14.13#29bd2f37b347a8cc9f81b0c38b52580d73eeb92c",
             .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
         },
+        .md4c = .{
+            .url = "git+https://github.com/mity/md4c#f9e5eb232b95b737373ae706648cb75bd259ed1a",
+            .hash = "N-V-__8AAN3DEgBavPIZJ2b1Vf9IcH3iCt8pR0iAm2NH5HkH",
+        },
+        .ratex = .{
+            .url = "git+https://github.com/erweixin/RaTeX#e9ecec7ae0a73c4c4e1c2fd1846f2c288f7f2f7f",
+            .hash = "N-V-__8AAKPoMQKDlVSX2aP7tltdbys_Pw0pMzpZPsebWN2r",
+        },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "assets", "data", "LICENSE" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "native", "vendor", "assets", "data", "LICENSE" },
 }

@@ -1,0 +1,27 @@
+# Clover's guard around RaTeX: a panic inside it becomes an equation shown as
+# its source, not the end of the app. Built by `build.zig`.
+[package]
+name = "clover-math"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+ratex-types = "=0.1.16"
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+# Panics must unwind to be caught. RaTeX's own library aborts on one.
+panic = "unwind"
+
+[workspace]
