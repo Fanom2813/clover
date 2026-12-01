@@ -46,6 +46,11 @@ the rest is waiting. See *Upstream opportunities* in `limitations.md`.
 | Parse one streamed chunk | 1.9–3.1 µs | 1.5–1.6 µs |
 | Search 138 providers by name | 7–13 µs | 3 µs |
 
+2026-12-01, `fast`, after the GPU-motion work (CPU renderer, `-Dportable=true`):
+a whole frame of that chat rebuilt 0.48–0.49 ms (353 boxes); a frame while an
+answer streams in 1.0–1.7 ms, flat as the answer grows to 26 KiB (finished
+Markdown pieces are reused); 14–24 MiB peak for the whole test process.
+
 The frame figure is the CPU side in nanoui's Tester, not GPU presentation. A
 heavily loaded run gave figures about four times higher and is not shown.
 
@@ -135,9 +140,18 @@ Code size did not change; the release binary is 1,999,861 bytes.
 Short springs for entrances and button presses (`src/ui/anim.zig`). After
 adding them: release binary 2,003,994 bytes (+4 KB); idle 0.0 % CPU with no
 CPU time gained over 10 s; 15 MB footprint just after start. A test checks that
-a settled screen asks for no more frames. The waiting indicator redraws six
-times a second (stepped, as T3 Code's), not every frame. Frame times during animations were
-not measured.
+a settled screen asks for no more frames.
+
+2026-12-01: the spinner (an arc) and the breathing labels are turned by the
+GPU (`spin`, `pulse`) on the last frame's geometry: nanoui's `redrawRetained`
+records 0 ms of build, layout and paint for those frames; the view is rebuilt
+only when something changes (text arriving, the clock's second, input). Every
+screen at rest, at desktop and phone widths, asks for no frames at all (test).
+That motion stuttered at about 1 fps until nanoui's pacing was patched
+(`docs/nanoui-pacing.patch`; see `architecture.md`). In the real app,
+`NANOUI_FRAMES=<file> zig build run` logs each frame's kind and its build,
+layout and paint times; GPU time per retained frame was not measured here
+(the sandbox has no Metal device).
 
 ## Choices measured
 
@@ -309,3 +323,23 @@ Validation: debug and release suites both passed 178 tests with 8 skipped
 (186 total); release executable built successfully. The isolated benchmark and
 checked-in Metal experiment both ran successfully. Earlier whole-app startup
 and footprint measurements have not been repeated for this change.
+
+## Interface pass: motion, drawer, composer (2026-12-01)
+
+Before (the previous commit, exported) and after, same machine, three runs
+each of `CLOVER_BENCH=1 zig build test -Dportable=true -Doptimize=ReleaseSmall`
+(the CPU renderer: Metal is not reachable from the sandbox these ran in):
+
+| | before | after |
+|---|---|---|
+| Frame of the 2,000-message chat (build, layout, paint) | 0.82–0.83 ms | 0.62–0.80 ms |
+| Memory the loaded chat holds | 2,320 KiB | 2,320 KiB |
+| `ReleaseSmall` binary, unstripped build output | 4,849,025 B | 4,869,567 B (+20 KB) |
+
+The loaders add no CPU work per frame: the spinner (`spin`) and the breathing
+labels (`pulse`) are applied by the GPU to the retained frame, at display
+rate and 24 Hz. The working row's clock rebuilds the view once a second while
+a turn runs. A test checks that every new screen, at phone width and with the
+drawer, settles with nothing animating, no frame requested (except a focused
+field's caret) and nothing GPU-driven left running. Not measured here: GPU
+time and footprint in a real window (needs a session with Metal).

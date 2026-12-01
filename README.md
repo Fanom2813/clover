@@ -31,18 +31,20 @@ and Apple Silicon builds compile but have **not been run** — see
    or *Sign in with OpenRouter*). Keys go only to the OS credential store.
    Installed `claude`, `codex`, `opencode` and `fx` appear there too: *Connect* one
    to use its own sign-in. Nothing of theirs runs between answers.
-2. Chat. *Auto rotate* tries your providers in order; pin a model from the
-   composer when you want one in particular.
+2. Chat. *Auto rotate* tries your providers in order; pin a model (and its
+   reasoning effort) from the composer's model button when you want one in
+   particular.
 3. **Usage** shows what was spent against each free tier's listed limits, and
    what providers say is left.
 4. **MCP servers**, **Skills** and **Agents** add tools and instructions.
-5. **Project folder** (composer): the model can then read and edit files and run
+5. **Project folder** (under the composer): the model can then read and edit files and run
    commands there. *Supervised* (the default) asks before each command and
    change, *Auto-accept edits* lets edits in the folder through, *Full access*
    asks nothing. Commands are **not sandboxed**.
 
 Shortcuts (Ctrl on Linux and Windows): ⌘K search, ⌘N new chat, ⌘B sidebar,
-Esc back. The menu-bar icon opens a compact chat.
+Esc back. The menu-bar icon opens a compact chat. The window narrows to a
+phone's width; there the sidebar slides over the chat instead.
 
 `CLOVER_HOME` moves the data folder.
 

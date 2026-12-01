@@ -8,6 +8,8 @@ const Io = std.Io;
 const catalog = @import("../catalog/catalog.zig");
 const config = @import("../core/config.zig");
 const usage = @import("../core/usage.zig");
+const history = @import("../core/history.zig");
+const steps = @import("steps.zig");
 const claude = @import("claude.zig");
 const codex = @import("codex.zig");
 const acp = @import("acp.zig");
@@ -63,6 +65,8 @@ pub const Sink = struct {
     content: *const fn (*anyopaque, []const u8) void,
     reasoning: *const fn (*anyopaque, []const u8) void,
     notice: *const fn (*anyopaque, []const u8) void,
+    /// A step began or ended; the same id comes again with its end.
+    step: *const fn (*anyopaque, history.Step) void,
     /// Whether the user lets the agent do what `detail` describes.
     approve: *const fn (*anyopaque, tool: []const u8, detail: []const u8) bool,
 };
@@ -70,6 +74,8 @@ pub const Sink = struct {
 pub const Answer = struct {
     content: std.ArrayList(u8) = .empty,
     reasoning: std.ArrayList(u8) = .empty,
+    /// What it did with its own tools, in order.
+    steps: std.ArrayList(history.Step) = .empty,
     tokens_in: ?u64 = null,
     tokens_out: ?u64 = null,
     /// What its plan says has been used, if it said.
@@ -180,12 +186,8 @@ pub const Session = struct {
         if (s.answer.content.items.len > 0 and !std.mem.endsWith(u8, s.answer.content.items, "\n\n")) try s.say("\n\n");
     }
 
-    /// The agent reports doing something.
-    pub fn did(s: *Session, what: []const u8) void {
-        s.answer.acted = true;
-        var buf: [300]u8 = undefined;
-        s.sink.notice(s.sink.ctx, std.fmt.bufPrint(&buf, "{s}: {s}", .{ name(s.req.kind), clip(what, 220) }) catch name(s.req.kind));
-    }
+    pub const begin = steps.begin;
+    pub const end = steps.end;
 
     /// Whether the agent may do something of its own: without a project,
     /// nothing; with one, as the mode says. A tool of one of Clover's MCP

@@ -23,10 +23,15 @@ const Run = struct {
     asked: usize = 0,
     tokens_in: u64 = 0,
     plan: usage.Plan = .{},
+    reasoning: std.ArrayList(u8) = .empty,
+    /// The steps the answer kept: "verb what => output", one a line.
+    steps: std.ArrayList(u8) = .empty,
 
     fn deinit(r: *Run) void {
         r.text.deinit(gpa);
         r.err.deinit(gpa);
+        r.reasoning.deinit(gpa);
+        r.steps.deinit(gpa);
     }
 
     fn wake(_: *anyopaque) void {}
@@ -73,7 +78,11 @@ fn turn(kind: cli.Cli, program: []const u8, environ: *const std.process.Environ.
                     run.asked += 1;
                     e.decide(decision);
                 },
-                .message => |m| run.tokens_in = m.tokens_in,
+                .reasoning => |t| try run.reasoning.appendSlice(gpa, t),
+                .message => |m| {
+                    run.tokens_in = m.tokens_in;
+                    for (m.steps) |st| try run.steps.print(gpa, "{s} {s} => {s}{s}\n", .{ st.verb, st.what, st.output, if (st.failed) " (failed)" else if (!st.done) " (unfinished)" else "" });
+                },
                 .done => |d| {
                     try run.err.appendSlice(gpa, d.err);
                     done = true;
@@ -106,13 +115,13 @@ test "agents ask before acting, obey the answer, and report usage" {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path[0..try tmp.dir.realPath(io, &path)];
 
-    const Case = struct { kind: cli.Cli, yes: []const u8, no: []const u8, tokens: u64 };
+    const Case = struct { kind: cli.Cli, yes: []const u8, no: []const u8, tokens: u64, step: []const u8 };
     for ([_]Case{
-        .{ .kind = .claude, .yes = "claude allow", .no = "claude deny", .tokens = 7 },
-        .{ .kind = .codex, .yes = "codex accept read-only", .no = "codex decline read-only", .tokens = 5 },
-        .{ .kind = .opencode, .yes = "opencode y", .no = "opencode n", .tokens = 7 },
+        .{ .kind = .claude, .yes = "claude allow", .no = "claude deny", .tokens = 7, .step = "Ran touch a => made a\n" },
+        .{ .kind = .codex, .yes = "codex accept read-only", .no = "codex decline read-only", .tokens = 5, .step = "Ran touch b => made b\n" },
+        .{ .kind = .opencode, .yes = "opencode y", .no = "opencode n", .tokens = 7, .step = "Ran touch c => made c\n" },
         // fx speaks the same protocol.
-        .{ .kind = .fx, .yes = "opencode y", .no = "opencode n", .tokens = 7 },
+        .{ .kind = .fx, .yes = "opencode y", .no = "opencode n", .tokens = 7, .step = "Ran touch c => made c\n" },
     }) |case| {
         try environ.put("HOME", dir);
         var yes = try turn(case.kind, fake, &environ, dir, dir, .supervised, .once, "go");
@@ -126,6 +135,9 @@ test "agents ask before acting, obey the answer, and report usage" {
             try std.testing.expectEqual(49, yes.plan.week_used);
         }
         if (case.kind == .claude) try std.testing.expectEqual(29, yes.plan.session_used);
+        // Its reasoning, every turn, and what its tools did and gave back.
+        try std.testing.expectEqualStrings("plan", yes.reasoning.items);
+        try std.testing.expectEqualStrings(case.step, yes.steps.items);
         var no = try turn(case.kind, fake, &environ, dir, dir, .supervised, .deny, "go");
         defer no.deinit();
         try std.testing.expectEqualStrings(case.no, no.text.items);
@@ -147,10 +159,11 @@ fn ask(k: *Keeper, a: std.mem.Allocator, kind: cli.Cli, program: []const u8, dir
         fn approve(_: *anyopaque, _: []const u8, _: []const u8) bool {
             return true;
         }
+        fn step(_: *anyopaque, _: history.Step) void {}
     };
     var nothing: u8 = 0;
     var cancel: std.atomic.Value(bool) = .init(false);
-    const got = try k.answer(a, chat, messages, .{ .kind = kind, .program = program, .cwd = dir, .project = true, .mode = mode, .prompt = "", .home = dir }, .{ .ctx = &nothing, .content = Yes.text, .reasoning = Yes.text, .notice = Yes.text, .approve = Yes.approve }, &cancel);
+    const got = try k.answer(a, chat, messages, .{ .kind = kind, .program = program, .cwd = dir, .project = true, .mode = mode, .prompt = "", .home = dir }, .{ .ctx = &nothing, .content = Yes.text, .reasoning = Yes.text, .notice = Yes.text, .step = Yes.step, .approve = Yes.approve }, &cancel);
     try std.testing.expectEqualStrings("", got.answer.problem);
     return got.answer.content.items;
 }
@@ -333,8 +346,9 @@ const Stopper = struct {
         std.debug.print("  asked to use: {s}\n", .{tool});
         return true;
     }
+    fn step(_: *anyopaque, _: history.Step) void {}
     fn sink(s: *Stopper) cli.Sink {
-        return .{ .ctx = s, .content = content, .reasoning = other, .notice = other, .approve = approve };
+        return .{ .ctx = s, .content = content, .reasoning = other, .notice = other, .step = step, .approve = approve };
     }
 };
 

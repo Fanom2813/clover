@@ -70,6 +70,8 @@ pub fn turn(s: *cli.Session) !void {
     } });
     // What the last file change would touch, for the question about it.
     var changing: []const u8 = "";
+    // The reasoning item in hand streamed some text.
+    var thought = false;
     while (try s.next()) |m| {
         const method = cli.str(m, "method");
         const id = cli.at(m, "id");
@@ -93,20 +95,38 @@ pub fn turn(s: *cli.Session) !void {
             }
         } else if (std.mem.eql(u8, method, "item/agentMessage/delta")) {
             try s.say(cli.str(m, "params.delta"));
-        } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta")) {
+        } else if (std.mem.eql(u8, method, "item/reasoning/summaryTextDelta") or std.mem.eql(u8, method, "item/reasoning/textDelta")) {
+            // Summaries when the model gives them, its raw text otherwise;
+            // an item that streamed neither is read whole when it ends.
             try s.think(cli.str(m, "params.delta"));
+            thought = true;
+        } else if (std.mem.eql(u8, method, "item/reasoning/summaryPartAdded")) {
+            if (s.answer.reasoning.items.len > 0) try s.think("\n\n");
         } else if (std.mem.eql(u8, method, "item/started")) {
-            const kind = cli.str(m, "params.item.type");
+            const item = cli.at(m, "params.item") orelse continue;
+            const kind = cli.str(item, "type");
             if (std.mem.eql(u8, kind, "agentMessage")) try s.paragraph();
-            if (std.mem.eql(u8, kind, "commandExecution")) s.did(cli.str(m, "params.item.command"));
-            if (std.mem.eql(u8, kind, "mcpToolCall")) s.did(cli.str(m, "params.item.tool"));
-            if (std.mem.eql(u8, kind, "fileChange")) {
-                var out: std.ArrayList(u8) = .empty;
-                if (cli.at(m, "params.item.changes")) |list| if (list == .array) for (list.array.items) |c| {
-                    try out.print(s.arena, "{s}{s}", .{ if (out.items.len > 0) "\n" else "", cli.str(c, "path") });
+            if (std.mem.eql(u8, kind, "reasoning")) {
+                if (s.answer.reasoning.items.len > 0) try s.think("\n\n");
+                thought = false;
+            }
+            if (std.mem.eql(u8, kind, "fileChange")) changing = try paths(s, item);
+            if (step(s, item)) |st| try s.begin(cli.str(item, "id"), st.verb, st.what);
+        } else if (std.mem.eql(u8, method, "item/completed")) {
+            const item = cli.at(m, "params.item") orelse continue;
+            const kind = cli.str(item, "type");
+            if (std.mem.eql(u8, kind, "reasoning") and !thought) {
+                for ([_][]const u8{ "summary", "content" }) |field| if (cli.at(item, field)) |parts| if (parts == .array) {
+                    for (parts.array.items) |part| if (part == .string) try s.think(part.string);
+                    if (parts.array.items.len > 0) break;
                 };
-                changing = out.items;
-                s.did(changing);
+            }
+            if (step(s, item)) |st| {
+                const status = cli.str(item, "status");
+                const bad_status = std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "declined");
+                const exit = cli.int(item, "exitCode");
+                const failed = bad_status or (exit != null and exit.? != 0) or cli.at(item, "error") != null and cli.at(item, "error").? != .null;
+                try s.end(cli.str(item, "id"), st.verb, st.what, try output(s, item, kind), failed);
             }
         } else if (std.mem.eql(u8, method, "thread/tokenUsage/updated")) {
             // `total` counts the whole thread; `last` is one model call.
@@ -129,6 +149,51 @@ pub fn turn(s: *cli.Session) !void {
             return;
         }
     }
+}
+
+const Step = struct { verb: []const u8, what: []const u8 };
+
+/// What an item does, for the work log; null for what is not a tool.
+fn step(s: *cli.Session, item: cli.Value) ?Step {
+    const kind = cli.str(item, "type");
+    if (std.mem.eql(u8, kind, "commandExecution")) return .{ .verb = "Ran", .what = cli.str(item, "command") };
+    if (std.mem.eql(u8, kind, "fileChange")) return .{ .verb = "Edited", .what = paths(s, item) catch "" };
+    if (std.mem.eql(u8, kind, "mcpToolCall")) return .{ .verb = "Called", .what = std.fmt.allocPrint(s.arena, "{s} · {s}", .{ cli.str(item, "server"), cli.str(item, "tool") }) catch cli.str(item, "tool") };
+    if (std.mem.eql(u8, kind, "dynamicToolCall")) return .{ .verb = "Called", .what = cli.str(item, "tool") };
+    if (std.mem.eql(u8, kind, "webSearch")) return .{ .verb = "Searched", .what = cli.str(item, "query") };
+    if (std.mem.eql(u8, kind, "imageView")) return .{ .verb = "Viewed", .what = cli.str(item, "path") };
+    return null;
+}
+
+/// The files a change touches, one a line.
+fn paths(s: *cli.Session, item: cli.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (cli.at(item, "changes")) |list| if (list == .array) for (list.array.items) |c| {
+        try out.print(s.arena, "{s}{s}", .{ if (out.items.len > 0) "\n" else "", cli.str(c, "path") });
+    };
+    return out.items;
+}
+
+/// What a finished item gave back, as text.
+fn output(s: *cli.Session, item: cli.Value, kind: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, kind, "commandExecution")) {
+        const text = cli.str(item, "aggregatedOutput");
+        const exit = cli.int(item, "exitCode");
+        return if (exit != null and exit.? != 0) std.fmt.allocPrint(s.arena, "{s}{s}exit code {d}", .{ text, if (text.len > 0 and text[text.len - 1] != '\n') "\n" else "", exit.? }) else text;
+    }
+    if (std.mem.eql(u8, kind, "fileChange")) {
+        var out: std.ArrayList(u8) = .empty;
+        if (cli.at(item, "changes")) |list| if (list == .array) for (list.array.items) |c| {
+            try out.print(s.arena, "{s}{s}\n{s}", .{ if (out.items.len > 0) "\n\n" else "", cli.str(c, "path"), cli.str(c, "diff") });
+        };
+        return out.items;
+    }
+    for ([_][]const u8{ "error", "result", "contentItems", "results" }) |field| if (cli.at(item, field)) |v| if (v != .null) {
+        if (v == .string) return v.string;
+        if (v == .object) if (v.object.get("message")) |msg| if (msg == .string) return msg.string;
+        return std.json.Stringify.valueAlloc(s.arena, v, .{ .whitespace = .indent_2 });
+    };
+    return "";
 }
 
 /// A window of up to a day is the session's; a longer one the week's.

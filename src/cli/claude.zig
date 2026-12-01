@@ -101,6 +101,45 @@ pub fn settle(s: *cli.Session) !void {
     }
 }
 
+const Step = struct { verb: []const u8, what: []const u8 };
+
+/// A tool call of Claude Code's, as the work log says it.
+fn step(s: *cli.Session, block: cli.Value) Step {
+    const name = cli.str(block, "name");
+    const known = [_]struct { name: []const u8, verb: []const u8, key: []const u8 }{
+        .{ .name = "Bash", .verb = "Ran", .key = "input.command" },
+        .{ .name = "Read", .verb = "Read", .key = "input.file_path" },
+        .{ .name = "Edit", .verb = "Edited", .key = "input.file_path" },
+        .{ .name = "MultiEdit", .verb = "Edited", .key = "input.file_path" },
+        .{ .name = "Write", .verb = "Wrote", .key = "input.file_path" },
+        .{ .name = "NotebookEdit", .verb = "Edited", .key = "input.notebook_path" },
+        .{ .name = "Grep", .verb = "Searched", .key = "input.pattern" },
+        .{ .name = "Glob", .verb = "Listed", .key = "input.pattern" },
+        .{ .name = "WebFetch", .verb = "Fetched", .key = "input.url" },
+        .{ .name = "WebSearch", .verb = "Searched the web", .key = "input.query" },
+        .{ .name = "Task", .verb = "Delegated", .key = "input.description" },
+        .{ .name = "TodoWrite", .verb = "Planned", .key = "" },
+    };
+    for (known) |k| if (std.mem.eql(u8, name, k.name)) return .{ .verb = k.verb, .what = if (k.key.len > 0) cli.str(block, k.key) else "" };
+    const input = if (cli.at(block, "input")) |v| std.json.Stringify.valueAlloc(s.arena, v, .{}) catch "" else "";
+    return .{ .verb = name, .what = input };
+}
+
+/// A tool result's content: text, or a list of parts of which the text ones count.
+fn resultText(s: *cli.Session, content: ?cli.Value) ![]const u8 {
+    const v = content orelse return "";
+    if (v == .string) return v.string;
+    if (v != .array) return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (v.array.items) |part| {
+        const text = cli.str(part, "text");
+        if (text.len == 0) continue;
+        if (out.items.len > 0) try out.append(s.arena, '\n');
+        try out.appendSlice(s.arena, text);
+    }
+    return out.items;
+}
+
 pub fn turn(s: *cli.Session) !void {
     try s.send(.{ .type = "user", .message = .{ .role = "user", .content = s.req.prompt } });
     while (try s.next()) |m| {
@@ -118,9 +157,17 @@ pub fn turn(s: *cli.Session) !void {
             if (content != .array) continue;
             for (content.array.items) |block| {
                 if (!std.mem.eql(u8, cli.str(block, "type"), "tool_use")) continue;
-                var buf: [400]u8 = undefined;
-                const detail = if (cli.str(block, "input.command").len > 0) cli.str(block, "input.command") else cli.str(block, "input.file_path");
-                s.did(std.fmt.bufPrint(&buf, "{s} {s}", .{ cli.str(block, "name"), detail[0..@min(detail.len, 300)] }) catch cli.str(block, "name"));
+                const st = step(s, block);
+                try s.begin(cli.str(block, "id"), st.verb, st.what);
+            }
+        } else if (std.mem.eql(u8, kind, "user")) {
+            // What its tools gave back comes as the user's turn.
+            const content = cli.at(m, "message.content") orelse continue;
+            if (content != .array) continue;
+            for (content.array.items) |block| {
+                if (!std.mem.eql(u8, cli.str(block, "type"), "tool_result")) continue;
+                const failed = if (cli.at(block, "is_error")) |v| v == .bool and v.bool else false;
+                try s.end(cli.str(block, "tool_use_id"), "Used", "a tool", try resultText(s, cli.at(block, "content")), failed);
             }
         } else if (std.mem.eql(u8, kind, "control_request")) {
             try control(s, m);

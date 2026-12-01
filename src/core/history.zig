@@ -13,12 +13,29 @@ pub const ToolCall = struct {
     arguments: []const u8,
 };
 
+/// Something an installed agent did with its own tools (a command, an edit,
+/// a search), kept to be shown as the work log. Never sent to a model.
+pub const Step = struct {
+    /// The agent's own id for it, to match its end to its start.
+    id: []const u8 = "",
+    /// "Ran", "Edited", "Called".
+    verb: []const u8,
+    /// On what: the command, the files, the tool.
+    what: []const u8 = "",
+    /// What it gave back, cut short.
+    output: []const u8 = "",
+    done: bool = false,
+    failed: bool = false,
+};
+
 pub const Message = struct {
     role: Role,
     content: []const u8 = "",
     reasoning: []const u8 = "",
     /// Assistant: the tools it asked for.
     calls: []const ToolCall = &.{},
+    /// Assistant: what an installed agent did with its own tools.
+    steps: []const Step = &.{},
     /// Tool: which call this answers, and the tool's name.
     call_id: []const u8 = "",
     name: []const u8 = "",
@@ -29,6 +46,9 @@ pub const Message = struct {
     /// The token counts are Clover's estimate, not the provider's.
     estimated: bool = false,
     failed: bool = false,
+    /// Tool: what it gave back is an error (shown so; still sent to the
+    /// model, which needs to know). Not the same as `failed`.
+    is_error: bool = false,
     time: i64 = 0,
     /// User: the files put into the prompt.
     files: []const Attachment = &.{},

@@ -7,7 +7,7 @@ const anim = @import("anim.zig");
 const app_mod = @import("../app.zig");
 const App = app_mod.App;
 
-const max_results = 9;
+const max_results = 10;
 const layer = 20;
 
 pub const Palette = struct {
@@ -37,6 +37,8 @@ const commands = [_]Item{
     .{ .label = "Skills", .hint = "Screen", .icon = "sparkles", .action = .{ .view = .skills } },
     .{ .label = "Agents", .hint = "Screen", .icon = "person.fill", .action = .{ .view = .agents } },
     .{ .label = "Settings", .hint = "Screen", .icon = "gearshape", .action = .{ .view = .settings } },
+    .{ .label = "Voice input", .hint = "Screen", .icon = "waveform.path.ecg", .action = .{ .view = .voice } },
+    .{ .label = "About Clover", .hint = "Screen", .icon = "info.circle", .action = .{ .view = .about } },
 };
 
 fn results(c: *ui.Context, app: *App, query: []const u8) []const Item {

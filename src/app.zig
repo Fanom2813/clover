@@ -21,7 +21,7 @@ const Shells = @import("agent/shells.zig").Shells;
 const cli = @import("cli/cli.zig");
 const Keeper = @import("cli/keeper.zig").Keeper;
 
-pub const View = enum { chat, providers, usage, mcp, skills, agents, settings };
+pub const View = enum { chat, providers, usage, mcp, skills, agents, settings, voice, about };
 
 /// How many of a long conversation's messages are drawn at once.
 pub const shown_step = 40;
@@ -34,8 +34,29 @@ pub const Stream = struct {
     provider: std.ArrayList(u8) = .empty,
     model: std.ArrayList(u8) = .empty,
     notice: std.ArrayList(u8) = .empty,
+    /// What an installed agent has done so far, its strings in `step_arena`.
+    steps: std.ArrayList(history.Step) = .empty,
+    step_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    /// When the turn began (ms since the epoch), for "Working for 12s".
+    started_ms: i64 = 0,
+
+    fn clearSteps(s: *Stream, gpa: std.mem.Allocator) void {
+        s.steps.clearAndFree(gpa);
+        _ = s.step_arena.reset(.free_all);
+    }
+
+    /// Adds a step, or brings the one with its id up to date.
+    fn step(s: *Stream, gpa: std.mem.Allocator, st: history.Step) !void {
+        const copy = try events.dupe(s.step_arena.allocator(), st);
+        for (s.steps.items) |*old| if (st.id.len > 0 and std.mem.eql(u8, old.id, st.id)) {
+            old.* = copy;
+            return;
+        };
+        try s.steps.append(gpa, copy);
+    }
 
     fn clear(s: *Stream, gpa: std.mem.Allocator) void {
+        s.clearSteps(gpa);
         s.content.clearAndFree(gpa);
         s.reasoning.clearAndFree(gpa);
         s.notice.clearRetainingCapacity();
@@ -183,6 +204,7 @@ pub const App = struct {
         a.cfg.deinit();
         a.clearApproval();
         a.stream.clear(a.gpa);
+        a.stream.step_arena.deinit();
         a.stream.provider.deinit(a.gpa);
         a.stream.model.deinit(a.gpa);
         a.stream.notice.deinit(a.gpa);
@@ -685,6 +707,7 @@ pub const App = struct {
         a.stream.clear(a.gpa);
         a.banner.clearRetainingCapacity();
         if (use_tools and a.cfg.value.folder.len > 0 and folder.len == 0) a.setBanner("The project folder is gone, so this answer has no file or command tools.");
+        a.stream.started_ms = util.nowMs(a.io);
         a.live_len = @min(conv.id.len, a.live_id.len);
         @memcpy(a.live_id[0..a.live_len], conv.id[0..a.live_len]);
         a.root.dir.createDirPath(a.io, "scratch") catch {};
@@ -740,7 +763,8 @@ pub const App = struct {
     fn drainSpeech(a: *App) bool {
         const running = a.speech.download_thread != null;
         switch (a.speech.poll()) {
-            .none => return running and a.speech.download_thread == null,
+            // A finished download, or a recording ended by its time limit.
+            .none => return (running and a.speech.download_thread == null) or (if (a.speech.recorder) |r| !r.recording() else false),
             .problem => |why| {
                 var buf: [200]u8 = undefined;
                 a.setBanner(std.fmt.bufPrint(&buf, "Voice input failed: {s}", .{why}) catch "Voice input failed.");
@@ -769,6 +793,7 @@ pub const App = struct {
                     replace(a.gpa, &a.stream.model, s.model);
                     a.stream.content.clearRetainingCapacity();
                     a.stream.reasoning.clearRetainingCapacity();
+                    a.stream.clearSteps(a.gpa);
                 },
                 .content => |t| a.stream.content.appendSlice(a.gpa, t) catch {
                     a.engine.stop();
@@ -779,6 +804,7 @@ pub const App = struct {
                     a.failed("Could not display reasoning", error.OutOfMemory);
                 },
                 .notice => |t| replace(a.gpa, &a.stream.notice, t),
+                .step => |st| a.stream.step(a.gpa, st) catch {},
                 .approval => |p| {
                     a.clearApproval();
                     const title = a.gpa.dupe(u8, p.title) catch continue;
@@ -791,6 +817,7 @@ pub const App = struct {
                     if (m.role == .assistant) {
                         a.stream.content.clearRetainingCapacity();
                         a.stream.reasoning.clearRetainingCapacity();
+                        a.stream.clearSteps(a.gpa);
                     }
                 },
                 .done => |d| {

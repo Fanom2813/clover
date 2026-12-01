@@ -25,6 +25,14 @@ const Host = struct {
 
 var host: Host = undefined;
 
+// The app's Info.plist inside the executable, where macOS looks for it when
+// there is no Clover.app around it (`zig build run`): without it, the
+// microphone and speech recognition have no reason to show and refuse.
+const info_plist = @embedFile("platform/Info.plist").*;
+comptime {
+    if (builtin.os.tag == .macos) @export(&info_plist, .{ .name = "clover_info_plist", .section = "__TEXT,__info_plist" });
+}
+
 /// From any thread: have the main thread take what is queued.
 fn wake(_: *anyopaque) void {
     if (host.pending.swap(true, .acq_rel)) return;
@@ -36,6 +44,7 @@ fn onMain(_: ?*anyopaque) callconv(.c) void {
     if (host.app.drain()) redraw(host.app);
 }
 
+
 fn redraw(_: *App) void {
     if (host.window) |w| w.redraw();
     if (host.compact) |w| w.redraw();
@@ -46,8 +55,8 @@ fn mainWindow() !*nanoui.Window {
         .title = "Clover",
         .width = 1160,
         .height = 760,
-        .min_width = 720,
-        .min_height = 480,
+        .min_width = 360,
+        .min_height = 420,
         .title_bar = .hidden,
         .traffic_lights = .{ .x = 18, .y = 26 },
         .frame_autosave = "main",

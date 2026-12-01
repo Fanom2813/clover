@@ -43,6 +43,10 @@ def claude():
         send({"type": "rate_limit_event", "session_id": "sess-claude", "rate_limit_info": {"unifiedWindows": {"five_hour": {"utilization": 0.29, "resetsAt": 4000000000}}}})
         send({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "touch a"}}})
         reply = read()["response"]["response"]["behavior"]
+        send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "plan"}}})
+        if reply == "allow":
+            send({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "touch a"}}]}})
+            send({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "made a"}], "is_error": False}]}})
         send({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": said("claude", reply, asked, turn, resumed)}}})
         send({"type": "result", "is_error": False, "usage": {"input_tokens": 3, "cache_read_input_tokens": 4, "output_tokens": 2}})
         if "DIE" in asked:
@@ -78,6 +82,13 @@ def codex():
         send({"id": message["id"], "result": {}})
         send({"id": 0, "method": "item/commandExecution/requestApproval", "params": {"command": "touch b"}})
         reply = read()["result"]["decision"]
+        # Raw reasoning, with no summary: read as it streams.
+        send({"method": "item/started", "params": {"item": {"type": "reasoning", "id": "r1", "summary": [], "content": []}}})
+        send({"method": "item/reasoning/textDelta", "params": {"delta": "plan", "itemId": "r1"}})
+        send({"method": "item/completed", "params": {"item": {"type": "reasoning", "id": "r1", "summary": [], "content": ["plan"]}}})
+        if reply == "accept":
+            send({"method": "item/started", "params": {"item": {"type": "commandExecution", "id": "c1", "command": "touch b", "status": "inProgress"}}})
+            send({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "c1", "command": "touch b", "status": "completed", "aggregatedOutput": "made b", "exitCode": 0}}})
         send({"method": "item/agentMessage/delta", "params": {"delta": said("codex", "%s %s" % (reply, sandbox), prompt, turn, resumed)}})
         send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {"inputTokens": 5, "outputTokens": 1}}}})
         send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"primary": {"usedPercent": 15, "windowDurationMins": 300, "resetsAt": 4000000000}, "secondary": {"usedPercent": 49, "windowDurationMins": 10080, "resetsAt": 4000000000}}}})
@@ -112,6 +123,10 @@ def opencode():
         turn += 1
         send({"jsonrpc": "2.0", "id": 0, "method": "session/request_permission", "params": {"toolCall": {"title": "shell", "rawInput": {"command": "touch c"}}, "options": [{"optionId": "y", "kind": "allow_once"}, {"optionId": "n", "kind": "reject_once"}]}})
         reply = read()["result"]["outcome"]["optionId"]
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "plan"}}}})
+        if reply == "y":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "touch c", "kind": "execute", "status": "pending"}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "made c"}}]}}})
         send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": said("opencode", reply, prompt, turn, resumed)}}}})
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn", "usage": {"inputTokens": 7, "outputTokens": 3}}})
 

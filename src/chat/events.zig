@@ -11,6 +11,8 @@ pub const Event = union(enum) {
     reasoning: []const u8,
     /// Something worth showing: a failover, a wait.
     notice: []const u8,
+    /// An installed agent began or finished a step (matched by its id).
+    step: history.Step,
     /// A tool wants to run; answered with `Engine.decide`.
     approval: struct { title: []const u8, detail: []const u8 },
     /// A command wrote something or ended.

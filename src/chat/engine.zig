@@ -158,7 +158,7 @@ pub const Engine = struct {
                     if (m.calls.len == 0 or m.failed) return "";
                     for (m.calls) |c| {
                         const result = try e.runTool(a, job, &set, c);
-                        const reply: history.Message = .{ .role = .tool, .call_id = c.id, .name = c.name, .content = result.text, .failed = false, .time = util.nowSec(e.io) };
+                        const reply: history.Message = .{ .role = .tool, .call_id = c.id, .name = c.name, .content = result.text, .is_error = result.failed, .time = util.nowSec(e.io) };
                         try messages.append(a, reply);
                         e.queue.push(.{ .message = reply });
                     }
@@ -465,6 +465,11 @@ pub const Engine = struct {
             s.e.notice("{s}", .{text});
         }
 
+        fn step(p: *anyopaque, st: history.Step) void {
+            const s: *AgentSink = @ptrCast(@alignCast(p));
+            s.e.queue.push(.{ .step = st });
+        }
+
         fn ask(p: *anyopaque, tool: []const u8, detail: []const u8) bool {
             const s: *AgentSink = @ptrCast(@alignCast(p));
             const a = s.e.job_arena.allocator();
@@ -504,7 +509,7 @@ pub const Engine = struct {
             .prompt = "",
             .mcp = servers.items,
             .home = try std.fs.path.join(a, &.{ std.fs.path.dirname(job.scratch) orelse job.scratch, "agent-config" }),
-        }, .{ .ctx = &sink, .content = AgentSink.content, .reasoning = AgentSink.reasoning, .notice = AgentSink.say, .approve = AgentSink.ask }, &e.cancel) catch |x| {
+        }, .{ .ctx = &sink, .content = AgentSink.content, .reasoning = AgentSink.reasoning, .notice = AgentSink.say, .step = AgentSink.step, .approve = AgentSink.ask }, &e.cancel) catch |x| {
             const why = try std.fmt.allocPrint(a, "{s} could not be run: {s}", .{ name, describe(x) });
             if (first) try e.router.failed(c, .transient, why, util.nowSec(e.io));
             return .{ .failed = .{ .why = why, .kind = .transient } };
@@ -536,6 +541,7 @@ pub const Engine = struct {
             .role = .assistant,
             .content = content,
             .reasoning = answer.reasoning.items,
+            .steps = answer.steps.items,
             .provider = endpoint.name,
             .model = c.model,
             .tokens_in = tokens_in,
@@ -546,7 +552,15 @@ pub const Engine = struct {
         return .{ .answered = try events.dupe(a, m) };
     }
 
-    const ToolResult = struct { text: []const u8 };
+    /// What a tool gave back, and whether that is an error (shown as failed).
+    const ToolResult = struct {
+        text: []const u8,
+        failed: bool = false,
+
+        fn fail(text: []const u8) ToolResult {
+            return .{ .text = text, .failed = true };
+        }
+    };
 
     /// Asks the user, unless `key` was already allowed for this session.
     fn approve(e: *Engine, key: []const u8, title: []const u8, detail: []const u8) !bool {
@@ -575,38 +589,38 @@ pub const Engine = struct {
         return e.approve(key, try std.fmt.allocPrint(a, "{s} wants to run {s}", .{ source, tool }), args);
     }
 
-    fn runCoding(e: *Engine, a: std.mem.Allocator, job: Job, kind: coding.Kind, raw: []const u8) ![]const u8 {
-        const procs = e.shells orelse return "Commands are not available.";
-        const args = util.fromJson(coding.Args, a, raw) catch return "The arguments were not understood.";
+    fn runCoding(e: *Engine, a: std.mem.Allocator, job: Job, kind: coding.Kind, raw: []const u8) !ToolResult {
+        const procs = e.shells orelse return .fail("Commands are not available.");
+        const args = util.fromJson(coding.Args, a, raw) catch return .fail("The arguments were not understood.");
         var target: ?edits.Resolved = null;
         switch (kind) {
-            .read_file, .write_file, .edit_file => target = edits.resolve(a, e.io, job.folder, args.path) catch |x| return failedWith(a, x),
+            .read_file, .write_file, .edit_file => target = edits.resolve(a, e.io, job.folder, args.path) catch |x| return .fail(failedWith(a, x)),
             else => {},
         }
-        if (kind == .bash and args.command.len == 0) return "No command was given.";
-        if (kind == .write_file and args.content == null) return "No content was given.";
-        if (kind == .edit_file and args.new == null) return "No `new` text was given.";
+        if (kind == .bash and args.command.len == 0) return .fail("No command was given.");
+        if (kind == .write_file and args.content == null) return .fail("No content was given.");
+        if (kind == .edit_file and args.new == null) return .fail("No `new` text was given.");
         if (try coding.ask(a, job.mode, kind, args, target)) |q| {
-            if (!try e.approve(q.key, q.title, q.detail)) return "The user did not allow this.";
+            if (!try e.approve(q.key, q.title, q.detail)) return .fail("The user did not allow this.");
         }
         switch (kind) {
-            .read_file => return edits.read(a, e.io, target.?.path, args.offset, args.limit) catch |x| failedWith(a, x),
+            .read_file => return .{ .text = edits.read(a, e.io, target.?.path, args.offset, args.limit) catch |x| return .fail(failedWith(a, x)) },
             .write_file => {
-                edits.write(e.io, target.?.path, args.content.?) catch |x| return failedWith(a, x);
-                return std.fmt.allocPrint(a, "Wrote {d} bytes to {s}.", .{ args.content.?.len, target.?.path });
+                edits.write(e.io, target.?.path, args.content.?) catch |x| return .fail(failedWith(a, x));
+                return .{ .text = try std.fmt.allocPrint(a, "Wrote {d} bytes to {s}.", .{ args.content.?.len, target.?.path }) };
             },
             .edit_file => {
-                const n = edits.edit(a, e.io, target.?.path, args.old, args.new.?, args.replace_all) catch |x| return failedWith(a, x);
-                return std.fmt.allocPrint(a, "Replaced {d} in {s}.", .{ n, target.?.path });
+                const n = edits.edit(a, e.io, target.?.path, args.old, args.new.?, args.replace_all) catch |x| return .fail(failedWith(a, x));
+                return .{ .text = try std.fmt.allocPrint(a, "Replaced {d} in {s}.", .{ n, target.?.path }) };
             },
-            .bash => return e.command(a, job, procs, args),
+            .bash => return .{ .text = try e.command(a, job, procs, args) },
             .bash_output => {
                 var left = @as(u32, @min(args.wait, coding.max_timeout_s)) * 10;
                 while (left > 0 and !e.cancel.load(.acquire) and !procs.wait(args.id, 100)) left -= 1;
-                const i = try procs.info(a, args.id, 16 * 1024) orelse return "There is no command with that id.";
-                return coding.report(a, i);
+                const i = try procs.info(a, args.id, 16 * 1024) orelse return .fail("There is no command with that id.");
+                return .{ .text = try coding.report(a, i) };
             },
-            .bash_stop => return if (procs.stop(args.id)) "Stopped." else "There is no command with that id.",
+            .bash_stop => return if (procs.stop(args.id)) .{ .text = "Stopped." } else .fail("There is no command with that id."),
         }
     }
 
@@ -645,33 +659,33 @@ pub const Engine = struct {
     }
 
     fn runTool(e: *Engine, a: std.mem.Allocator, job: Job, set: *const tools.Set, c: history.ToolCall) !ToolResult {
-        const target = set.find(c.name) orelse return .{ .text = "There is no such tool." };
-        if (e.cancel.load(.acquire)) return .{ .text = "Cancelled by the user." };
-        const denied: ToolResult = .{ .text = "The user did not allow this tool to run." };
+        const target = set.find(c.name) orelse return .fail("There is no such tool.");
+        if (e.cancel.load(.acquire)) return .fail("Cancelled by the user.");
+        const denied: ToolResult = .fail("The user did not allow this tool to run.");
         switch (target) {
-            .coding => |kind| return .{ .text = try e.runCoding(a, job, kind, c.arguments) },
+            .coding => |kind| return e.runCoding(a, job, kind, c.arguments),
             .mcp => |m| {
                 if (!try e.approveExternal(job, m.client.name, m.tool, c.arguments)) return denied;
                 e.notice("Running {s} on {s}…", .{ m.tool, m.client.name });
                 const r = m.client.call(a, m.tool, c.arguments) catch |x| {
                     const why = try std.fmt.allocPrint(a, "The tool failed: {s} {s}", .{ describe(x), m.client.err });
                     if (x != error.ServerError) e.pool.drop(m.client);
-                    return .{ .text = why };
+                    return .fail(why);
                 };
-                return .{ .text = if (r.failed) try std.mem.concat(a, u8, &.{ "Error: ", r.text }) else r.text };
+                return .{ .text = if (r.failed) try std.mem.concat(a, u8, &.{ "Error: ", r.text }) else r.text, .failed = r.failed };
             },
             .use_skill, .read_skill_file, .run_skill_script => {
                 const Args = struct { name: []const u8, path: []const u8 = "", script: []const u8 = "", args: []const []const u8 = &.{} };
-                const args = util.fromJson(Args, a, c.arguments) catch return .{ .text = "The arguments were not understood." };
+                const args = util.fromJson(Args, a, c.arguments) catch return .fail("The arguments were not understood.");
                 const skill = for (job.skills) |s| {
                     if (std.mem.eql(u8, s.name, args.name)) break s;
-                } else return .{ .text = "There is no such skill." };
+                } else return .fail("There is no such skill.");
                 if (target == .run_skill_script) {
                     if (!try e.approveExternal(job, skill.name, args.script, c.arguments)) return denied;
-                    const r = skills.run(a, e.io, skill, args.script, args.args) catch |x| return .{ .text = try std.fmt.allocPrint(a, "The script could not run: {s}", .{@errorName(x)}) };
-                    return .{ .text = try std.fmt.allocPrint(a, "{s}{s}", .{ if (r.failed) "The script failed.\n" else "", r.text }) };
+                    const r = skills.run(a, e.io, skill, args.script, args.args) catch |x| return .fail(try std.fmt.allocPrint(a, "The script could not run: {s}", .{@errorName(x)}));
+                    return .{ .text = try std.fmt.allocPrint(a, "{s}{s}", .{ if (r.failed) "The script failed.\n" else "", r.text }), .failed = r.failed };
                 }
-                const text = skills.read(a, e.io, skill, if (target == .use_skill) "" else args.path) catch return .{ .text = "That could not be read." };
+                const text = skills.read(a, e.io, skill, if (target == .use_skill) "" else args.path) catch return .fail("That could not be read.");
                 return .{ .text = text };
             },
         }

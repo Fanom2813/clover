@@ -1,7 +1,8 @@
 //! The two views: the main window and the tray's compact chat.
 const std = @import("std");
 const builtin = @import("builtin");
-const ui = @import("nanoui").ui;
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
 const theme = @import("theme.zig");
 const widgets = @import("widgets.zig");
 const anim = @import("anim.zig");
@@ -22,9 +23,16 @@ const lights = if (builtin.os.tag == .macos) 68 else 4;
 pub const Main = struct {
     app: *App,
     forms: Forms = .{},
+    usage: usage.State = .{},
     palette: palette.Palette = .{},
     /// What the main window showed last, to bring a new screen in.
     shown: View = .chat,
+    /// The sidebar over a narrow window, and what it was opened on (it
+    /// closes once something else is chosen).
+    drawer: bool = false,
+    drawer_on: [32]u8 = undefined,
+    drawer_on_len: usize = 0,
+    drawer_view: View = .chat,
     /// Set by the host as the tray's chat opens.
     compact_fresh: bool = false,
     /// Set by the host: opens the window again from the compact chat.
@@ -48,14 +56,23 @@ pub const Main = struct {
         // Events that arrived without a wake (tests, or a window just shown).
         if (app.drain()) c.changed = true;
 
-        if (c.shortcut(.{ .key = 'n', .cmd = builtin.os.tag == .macos, .ctrl = builtin.os.tag != .macos })) app.newChat();
-        if (c.shortcut(.{ .key = 'b', .cmd = builtin.os.tag == .macos, .ctrl = builtin.os.tag != .macos })) app.sidebar_open = !app.sidebar_open;
-        if (c.shortcut(.{ .key = 'k', .cmd = builtin.os.tag == .macos, .ctrl = builtin.os.tag != .macos })) m.palette.show();
-        if (c.shortcut(.{ .key = ui.Shortcut.escape }) and app.view != .chat and !m.palette.open) app.view = .chat;
+        const narrow = c.size.w < widgets.narrow;
+        const mod_cmd = builtin.os.tag == .macos;
+        if (c.shortcut(.{ .key = 'n', .cmd = mod_cmd, .ctrl = !mod_cmd })) app.newChat();
+        if (c.shortcut(.{ .key = 'b', .cmd = mod_cmd, .ctrl = !mod_cmd })) {
+            if (narrow) m.toggleDrawer() else app.sidebar_open = !app.sidebar_open;
+        }
+        if (c.shortcut(.{ .key = 'k', .cmd = mod_cmd, .ctrl = !mod_cmd })) m.palette.show();
+        if (c.shortcut(.{ .key = ui.Shortcut.escape }) and !m.palette.open) {
+            if (m.drawer) m.drawer = false else if (app.view != .chat) app.view = .chat;
+        }
+        // The drawer has done its work once a chat or a screen is chosen.
+        if (m.drawer and (app.view != m.drawer_view or !std.mem.eql(u8, m.drawer_on[0..m.drawer_on_len], m.currentChat()))) m.drawer = false;
+        if (!narrow) m.drawer = false;
 
         const root = ui.div(c).row().sizeFull().bg(c.theme.background).itemsStretch();
         defer root.end();
-        const side = anim.slide(c, "sidebar", app.sidebar_open);
+        const side = anim.slide(c, "sidebar", app.sidebar_open and !narrow);
         if (side > 0.001) {
             ui.key(c, "side");
             const d = ui.div(c).row().w((sidebar.width + 1) * side).hFull().clip();
@@ -63,21 +80,77 @@ pub const Main = struct {
             sidebar.view(c, app, m.lightsRoom());
             ui.div(c).w(1).hFull().bg(c.theme.border).end();
         }
-        const main = ui.div(c).column().grow().minW(0).hFull();
-        defer main.end();
-        header(c, app, m.lightsRoom());
+        // Providers on a wide window is three panes, like Mail: its list
+        // runs the full height beside the sidebar, the bar over the rest.
+        const panes = app.view == .providers and !narrow;
+        if (panes) {
+            ui.key(c, "list-pane");
+            const pane = ui.div(c).column().w(providers.pane_width).hFull();
+            defer pane.end();
+            {
+                const bar = ui.div(c).row().wFull().h(52).px(12).gap(6).itemsCenter();
+                defer bar.end();
+                c.node(bar.index).style.window_drag = true;
+                _ = lead(m, c, narrow, 12);
+                providers.searchBox(c, app, &m.forms);
+            }
+            providers.browse(c, app, &m.forms);
+        }
+        if (panes) ui.div(c).w(1).hFull().bg(c.theme.border).end();
         {
+            const main = ui.div(c).column().grow().minW(0).hFull();
+            defer main.end();
+            header(m, c, narrow, !panes);
             ui.key(c, "screen");
-            const screen = ui.div(c).column().wFull().grow();
+            const screen = ui.div(c).column().wFull().grow().minW(0);
             defer screen.end();
             if (m.shown != app.view) anim.replay(c, screen.id());
             m.shown = app.view;
             anim.enter(c, screen, 6);
             m.page(c);
         }
+        m.drawerView(c, narrow);
+        // Forms over the page, outside its scrolling.
+        if (app.view != .chat) {
+            extensions.dialogs(c, app, &m.forms);
+            providers.dialogs(c, app, &m.forms);
+        }
         palette.view(c, app, &m.palette);
-        // Countdowns on screen tick.
-        if (app.view == .usage or app.view == .providers) c.frameIn(1);
+        // Countdowns ask for their own frames (Usage, a resting provider).
+    }
+
+    /// Opens or closes the sidebar over a narrow window.
+    fn toggleDrawer(m: *Main) void {
+        m.drawer = !m.drawer;
+        const id = m.currentChat();
+        m.drawer_on_len = @min(id.len, m.drawer_on.len);
+        @memcpy(m.drawer_on[0..m.drawer_on_len], id[0..m.drawer_on_len]);
+        m.drawer_view = m.app.view;
+    }
+
+    fn currentChat(m: *const Main) []const u8 {
+        return if (m.app.conv) |conv| conv.id else "";
+    }
+
+    /// The sidebar sliding over a narrow window, above a dimmed page.
+    fn drawerView(m: *Main, c: *ui.Context, narrow: bool) void {
+        const t = anim.slide(c, "drawer", m.drawer and narrow);
+        if (t <= 0.001) return;
+        ui.key(c, "drawer-scrim");
+        const scrim = ui.div(c).fixed().sizeFull().layer(15).bg(.{ .a = 0.45 * t }).occlude();
+        if (scrim.clicked()) m.drawer = false;
+        scrim.end();
+        ui.key(c, "drawer");
+        const w: f32 = @min(sidebar.width, c.size.w - 48);
+        const panel = ui.div(c).fixed().offset(-(w + 12) * (1 - t), 0).w(w).hFull().layer(16).clip().occlude().shadow(.{ .color = .{ .a = 0.35 * t }, .blur = 30, .x = 6 });
+        defer panel.end();
+        // The drawer's own toggle closes it, not the wide sidebar.
+        const was = m.app.sidebar_open;
+        sidebar.view(c, m.app, m.lightsRoom());
+        if (m.app.sidebar_open != was) {
+            m.app.sidebar_open = was;
+            m.drawer = false;
+        }
     }
 
     /// As T3 Code: the room for the traffic lights goes when they do.
@@ -96,12 +169,14 @@ pub const Main = struct {
                 const body = ui.div(c).column().wFull().grow();
                 defer body.end();
                 switch (app.view) {
-                    .providers => providers.view(c, app, &m.forms),
-                    .usage => usage.view(c, app),
+                    .providers => if (c.size.w < widgets.narrow) providers.view(c, app, &m.forms) else providers.current(c, app, &m.forms),
+                    .usage => usage.view(c, app, &m.usage),
                     .mcp => extensions.mcp(c, app, &m.forms),
                     .skills => extensions.skills(c, app, &m.forms),
                     .agents => extensions.agents(c, app, &m.forms),
                     .settings => settings.view(c, app),
+                    .voice => settings.voicePage(c, app),
+                    .about => settings.about(c, app),
                     .chat => unreachable,
                 }
             },
@@ -141,27 +216,43 @@ pub const Main = struct {
 };
 
 fn applyTheme(c: *ui.Context, app: *App) void {
-    const chosen: ?ui.Theme = switch (app.cfg.value.appearance) {
-        .system => null,
+    // Always one of ours, never null: nanoui sets the frame's fonts from the
+    // theme it passes in, before the view runs, and its own system themes
+    // name no font, so "System" used to draw in SF Pro, not Geist, and every
+    // text width (and so the spacing) changed with the appearance.
+    const use: ui.Theme = switch (app.cfg.value.appearance) {
+        .system => if (nanoui.isDark()) theme.dark else theme.light,
         .light => theme.light,
         .dark => theme.dark,
     };
-    // With the system's choice, nanoui's light or dark says which of ours.
-    const use = chosen orelse if (c.theme.dark) theme.dark else theme.light;
-    c.theme_chosen = chosen;
-    c.theme = use;
+    c.theme_chosen = use;
+    // Once nanoui passes ours (from the next pass on), keep what it passes:
+    // that carries the system's Increase Contrast.
+    if (c.theme.dark != use.dark or c.theme.font == null) c.theme = use;
 }
 
-fn header(c: *ui.Context, app: *App, room: f32) void {
+/// What the leftmost bar starts with when the sidebar is away: room for
+/// the window's buttons, and a way to bring the sidebar back.
+fn lead(m: *Main, c: *ui.Context, narrow: bool, padded: f32) bool {
+    const app = m.app;
+    if (!narrow and app.sidebar_open) return false;
+    ui.div(c).w(@max(0, m.lightsRoom() - 4 - padded)).h(1).end();
+    if (widgets.iconButton(c, "sidebar.left", "Show sidebar", m.drawer)) {
+        if (narrow) m.toggleDrawer() else app.sidebar_open = true;
+    }
+    if (app.view == .chat and widgets.iconButton(c, "square.and.pencil", "New chat", false)) app.newChat();
+    return true;
+}
+
+/// The bar over the page. `leftmost`: nothing stands between it and the
+/// sidebar (the Providers list pane does), so it starts with `lead`.
+fn header(m: *Main, c: *ui.Context, narrow: bool, leftmost: bool) void {
+    const app = m.app;
     const th = c.theme;
-    const bar = ui.div(c).row().wFull().h(52).px(16).gap(8).itemsCenter();
+    const bar = ui.div(c).row().wFull().h(52).pr(12).gap(6).itemsCenter();
     defer bar.end();
     c.node(bar.index).style.window_drag = true;
-    if (!app.sidebar_open) {
-        const gap = ui.div(c).w(@max(0, room - 16)).h(1);
-        gap.end();
-        if (widgets.iconButton(c, "sidebar.left", "Show sidebar", false)) app.sidebar_open = true;
-    }
+    if (!leftmost or !lead(m, c, narrow, 0)) ui.div(c).w(10).h(1).end();
     const title: []const u8 = switch (app.view) {
         .chat => if (app.conv) |conv| conv.title else "New chat",
         .providers => "Providers",
@@ -169,16 +260,27 @@ fn header(c: *ui.Context, app: *App, room: f32) void {
         .mcp => "MCP servers",
         .skills => "Skills",
         .agents => "Agents",
-        .settings => "Settings",
+        .settings => "General",
+        .voice => "Voice input",
+        .about => "About",
     };
+    const name = ui.div(c).row().grow().minW(0).gap(6).itemsCenter().pl(6);
+    // On a settings screen, where it is: "Settings / Providers".
+    if (app.view != .chat) {
+        ui.text(c, "Settings", .{ .size = 13, .color = th.muted });
+        ui.text(c, "/", .{ .size = 13, .color = theme.extraOf(c).faint });
+    }
     if (app.view == .chat) {
         if (app.agent()) |g| {
             ui.text(c, g.name, .{ .size = 13, .color = th.muted });
-            ui.text(c, "/", .{ .size = 13, .color = th.muted });
+            ui.text(c, "/", .{ .size = 13, .color = theme.extraOf(c).faint });
         }
     }
-    const name = ui.div(c).column().grow().minW(0);
-    ui.text(c, title, .{ .size = 13.5, .weight = .medium, .truncate = .ellipsis });
+    {
+        const t = ui.div(c).column().grow().minW(0);
+        defer t.end();
+        ui.text(c, title, .{ .size = 13.5, .weight = .medium, .truncate = .ellipsis });
+    }
     name.end();
     if (app.view != .chat and widgets.iconButton(c, "xmark", "Back to the chat", false)) app.view = .chat;
 }

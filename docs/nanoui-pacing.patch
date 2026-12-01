@@ -1,0 +1,21 @@
+--- a/src/ui/surface.zig
++++ b/src/ui/surface.zig
+@@ -432,11 +432,16 @@
+             if (more) {
+                 self.setRate(null);
+                 self.setPaced(true);
+-            } else if (c.frame_in != null) {
+-                wake.at(self, self.frame_in_due); // not a slowed link: see there
+             } else if (c.time_driven != .none) {
++                // GPU-driven motion (spin, pulse) keeps the link running even
++                // when a frame is also asked for later (a caret's blink, a
++                // clock): the link draws that frame when it is due
++                // (`frame_in_due`, within one link interval). Stopping it
++                // until then froze the motion between those frames.
+                 self.setRate(if (c.time_driven == .fast) null else 1.0 / 24.0);
+                 self.setPaced(true);
++            } else if (c.frame_in != null) {
++                wake.at(self, self.frame_in_due); // not a slowed link: see there
+             } else self.setPaced(false);
+         } else if (more or c.frame_in != null or c.time_driven != .none) self.scheduleTick();
+         if (!c.animating) {

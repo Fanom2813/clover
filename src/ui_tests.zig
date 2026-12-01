@@ -1,6 +1,7 @@
 //! The interface, driven without a window by nanoui's Tester: nothing
 //! reaches the screen, the network or the user's files.
 const std = @import("std");
+const util = @import("core/util.zig");
 const ui = @import("nanoui").ui;
 const theme = @import("ui/theme.zig");
 const root_view = @import("ui/root.zig");
@@ -12,6 +13,8 @@ const io = std.testing.io;
 
 test {
     _ = @import("ui/markdown.zig");
+    _ = @import("ui_tests_shell.zig");
+    _ = @import("ui/usage_data.zig");
 }
 
 fn nothing(_: *u8, _: *ui.Context) void {}
@@ -38,14 +41,14 @@ test "each bundled Geist family is the one drawn" {
     for (widths, 0..) |a, i| for (widths[i + 1 ..]) |b| try std.testing.expect(@abs(a - b) > 0.5);
 }
 
-const Fixture = struct {
+pub const Fixture = struct {
     tmp: std.testing.TmpDir,
     environ: std.process.Environ.Map,
     app: *App,
     main: root_view.Main,
     path: [std.fs.max_path_bytes]u8 = undefined,
 
-    fn init(f: *Fixture, config: []const u8) !void {
+    pub fn init(f: *Fixture, config: []const u8) !void {
         theme.registerFonts();
         f.tmp = std.testing.tmpDir(.{ .iterate = true });
         const dir = f.path[0..try f.tmp.dir.realPath(io, &f.path)];
@@ -55,14 +58,14 @@ const Fixture = struct {
         f.main = .{ .app = f.app };
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.main.deinit();
         f.app.destroy();
         f.environ.deinit();
         f.tmp.cleanup();
     }
 
-    fn tester(f: *Fixture, t: *ui.Tester) !void {
+    pub fn tester(f: *Fixture, t: *ui.Tester) !void {
         try t.init(gpa, .init(&f.main, root_view.Main.view), .{ .width = 1160, .height = 760 });
         t.settle(1);
     }
@@ -82,7 +85,7 @@ test "with nothing connected the first screen leads to providers" {
     try t.clickText("Groq");
     t.settle(1);
     try std.testing.expect(t.hasText("https://api.groq.com/openai/v1"));
-    try std.testing.expect(t.hasText("Save key"));
+    try std.testing.expect(t.hasText("Paste your API key"));
 }
 
 test "a keyless provider connects, and sending without a server says why" {
@@ -136,7 +139,10 @@ test "the command palette finds a screen, and settings has its own navigation" {
     try t.clickText("Skills");
     t.settle(1);
     try std.testing.expectEqual(.skills, f.app.view);
-    try t.clickText("Back");
+    try t.clickText("About Clover");
+    t.settle(1);
+    try std.testing.expectEqual(.about, f.app.view);
+    try t.clickText("Back to chats");
     t.settle(1);
     try std.testing.expectEqual(.chat, f.app.view);
 }
@@ -150,12 +156,20 @@ test "an agent is created through its form" {
     defer t.deinit();
     f.app.view = .agents;
     t.advance(0.1);
+    try std.testing.expect(t.hasText("No agents yet"));
     try t.clickText("New agent");
+    t.settle(1);
+    // Saved without a name: the dialog stays, and says why.
+    try t.clickText("Create agent");
+    t.settle(1);
+    try std.testing.expect(f.main.forms.agent_open and t.hasText("Give the agent a short name."));
+    f.app.banner.clearRetainingCapacity();
     t.settle(1);
     f.main.forms.agent_name.set("Reviewer");
     f.main.forms.agent_prompt.set("Review code.");
-    try t.clickText("Save agent");
+    try t.clickText("Create agent");
     t.settle(1);
+    try std.testing.expect(!f.main.forms.agent_open);
     try std.testing.expectEqualStrings("Reviewer", f.app.cfg.value.agents[0].name);
     try std.testing.expect(t.hasText("Review code."));
 }
@@ -193,6 +207,7 @@ test "screenshots when asked" {
     defer f.deinit();
     try f.app.ledger.record(.{ .provider = "groq", .model = "openai/gpt-oss-120b", .tokens_in = 5200, .tokens_out = 900 });
     try f.app.ledger.setPlan("cli-claude", .{ .session_used = 30, .session_reset = 4000000000, .week_used = 44, .week_reset = 4000000000 });
+    try base_usage(&f);
     f.app.programs.set(.claude, "/usr/local/bin/claude");
     try f.tmp.dir.createDirPath(io, "chats");
     try f.tmp.dir.writeFile(io, .{ .sub_path = "chats/demo.jsonl", .data = demo });
@@ -217,10 +232,16 @@ test "screenshots when asked" {
     f.app.view = .providers;
     f.main.forms.select("openrouter");
     try S.shot(&t, out, "providers");
-    for ([_]@import("app.zig").View{ .usage, .mcp, .skills, .agents, .settings }) |view| {
+    for ([_]@import("app.zig").View{ .usage, .mcp, .skills, .agents, .settings, .voice, .about }) |view| {
         f.app.view = view;
         try S.shot(&t, out, @tagName(view));
     }
+    f.app.view = .usage;
+    t.settle(1);
+    // The first reset is Groq's; its row opens Groq's page.
+    try t.clickText("in 50 min");
+    try S.shot(&t, out, "usage-groq");
+    f.main.usage.open_len = 0;
     f.app.view = .providers;
     f.main.forms.select("groq");
     try S.shot(&t, out, "p-groq");
@@ -231,6 +252,39 @@ test "screenshots when asked" {
     defer tall.deinit();
     f.app.view = .usage;
     try S.shot(&tall, out, "tall");
+    // The forms open over their pages.
+    f.app.view = .mcp;
+    f.main.forms.mcp_open = true;
+    try S.shot(&t, out, "dialog-mcp");
+    f.main.forms.mcp_open = false;
+    f.app.view = .agents;
+    f.main.forms.agent_open = true;
+    try S.shot(&t, out, "dialog-agent");
+    f.main.forms.agent_open = false;
+    // A chat that used tools, one of which failed.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "chats/tools.jsonl", .data = tool_demo });
+    f.app.reloadChats();
+    f.app.view = .chat;
+    f.app.openChat("tools");
+    try S.shot(&t, out, "tools");
+    // The phone-sized window: no sidebar, then the sidebar over the chat.
+    var phone: ui.Tester = undefined;
+    try phone.init(gpa, .init(&f.main, root_view.Main.view), .{ .width = 390, .height = 760, .dark = true });
+    defer phone.deinit();
+    f.app.openChat("demo");
+    try S.shot(&phone, out, "phone");
+    f.app.openChat("tools");
+    f.app.composer.set("Can the queue survive a crash too?");
+    try S.shot(&phone, out, "phone-tools");
+    f.app.composer.set("");
+    _ = phone.shortcut(.{ .key = 'b', .cmd = @import("builtin").os.tag == .macos, .ctrl = @import("builtin").os.tag != .macos });
+    try S.shot(&phone, out, "phone-drawer");
+    f.main.drawer = false;
+    f.app.view = .settings;
+    try S.shot(&phone, out, "phone-settings");
+    f.app.view = .providers;
+    try S.shot(&phone, out, "phone-providers");
+    f.app.view = .chat;
     var small: ui.Tester = undefined;
     try small.init(gpa, .init(&f.main, root_view.Main.compact), .{ .width = 380, .height = 520, .dark = true });
     defer small.deinit();
@@ -242,6 +296,16 @@ const demo =
     \\{"title":"Sync offline edits on reconnect","created":1796000000}
     \\{"role":"user","content":"Notes typed offline are lost on reload. Queue edits locally and sync them when we reconnect."}
     \\{"role":"assistant","content":"Offline edits now survive a reload.\n\n- **Queue first.** Every edit is written locally, in `queue.ts`.\n- **Replay in order.** The queue drains oldest first.\n\n## Checks\n\n| Check | Result |\n|---|---|\n| Unit tests | 14 passed |\n| Typecheck | Clean |\n\n```ts\nexport function drain(q: Edit[]) {\n  while (q.length) send(q.shift()!);\n}\n```","provider":"Groq","model":"openai/gpt-oss-120b","tokens_in":812,"tokens_out":164}
+    \\
+;
+
+pub const tool_demo =
+    \\{"title":"Make the queue durable","created":1796000000}
+    \\{"role":"user","content":"Find where edits are queued and make the queue survive a crash."}
+    \\{"role":"assistant","content":"","reasoning":"The queue lives in queue.ts. I should read it, then check the tests.","calls":[{"id":"a","name":"read_file","arguments":"{\"path\":\"src/queue.ts\"}"},{"id":"b","name":"bash","arguments":"{\"command\":\"npm test -- queue\"}"}],"provider":"Groq","model":"openai/gpt-oss-120b"}
+    \\{"role":"tool","call_id":"a","name":"read_file","content":"export const queue: Edit[] = [];"}
+    \\{"role":"tool","call_id":"b","name":"bash","content":"Error: jest not found","is_error":true}
+    \\{"role":"assistant","content":"The queue was in memory only, so a crash lost it. It is now written to **IndexedDB** before each edit is applied.","provider":"Groq","model":"openai/gpt-oss-120b","tokens_in":1200,"tokens_out":90}
     \\
 ;
 
@@ -498,12 +562,12 @@ test "voice input is off until chosen, and settings offers the models" {
     try t.init(gpa, .init(&f.main, root_view.Main.view), .{ .width = 1160, .height = 1400 });
     defer t.deinit();
     t.settle(1);
-    f.app.view = .settings;
+    f.app.view = .voice;
     t.settle(1);
     if (@import("speech/catalog.zig").engine == null) return;
-    try std.testing.expect(t.hasText("VOICE INPUT"));
+    try std.testing.expect(t.hasText("Downloaded models"));
     try std.testing.expect(t.hasText("English") and t.hasText("Other languages"));
-    try std.testing.expect(t.hasText("This Mac's speech recognition") and t.hasText("Online service, with your API key"));
+    try std.testing.expect(t.hasText("Speech recognition") and t.hasText("With your API key"));
     // Engine and model together, before anything is on disk.
     try std.testing.expect(t.hasText("40 MB to download"));
     if (std.c.getenv("CLOVER_SHOTS")) |dir| {
@@ -544,8 +608,31 @@ test "benchmarks when asked" {
     try f.tester(&t);
     defer t.deinit();
     start = now.us();
-    for (0..200) |_| t.frame();
-    std.debug.print("frame of that chat (build, layout, paint): {d:.2} ms\n", .{(now.us() - start) / 200 / 1000});
+    for (0..200) |_| {
+        t.ctx.changed = true;
+        t.frame();
+    }
+    std.debug.print("frame of that chat, rebuilt whole (build, layout, paint): {d:.2} ms, {d} boxes\n", .{ (now.us() - start) / 200 / 1000, t.ctx.nodes.items.len });
+    // An answer streaming in under it: a few words more each frame. The
+    // engine is marked busy on this chat so the live answer is drawn.
+    @memcpy(f.app.live_id[0.."bench".len], "bench");
+    f.app.live_len = "bench".len;
+    f.app.engine.running.store(true, .release);
+    defer f.app.engine.running.store(false, .release);
+    f.app.stream.started_ms = util.nowMs(io);
+    try f.app.stream.provider.appendSlice(gpa, "Groq");
+    start = now.us();
+    for (0..200) |_| {
+        // About 150 bytes a frame: a 30 KiB answer by the end.
+        try f.app.stream.content.appendSlice(gpa, "More words arrive with **some bold**, a `code span`, and a list:\n\n- one item that runs on a little\n- another\n\nThen a paragraph again. ");
+        t.ctx.changed = true;
+        t.frame();
+    }
+    std.debug.print("frame while an answer streams in ({d} KiB of it by the end): {d:.2} ms\n", .{ f.app.stream.content.items.len / 1024, (now.us() - start) / 200 / 1000 });
+    f.app.stream.content.clearRetainingCapacity();
+    var ru: std.c.rusage = undefined;
+    _ = std.c.getrusage(0, &ru);
+    std.debug.print("peak memory of the whole test process: {d:.1} MiB\n", .{@as(f64, @floatFromInt(ru.maxrss)) / (1024 * 1024)});
 
     var a: openai.Answer = .init(gpa);
     defer a.deinit();
@@ -560,4 +647,19 @@ test "benchmarks when asked" {
         if (std.ascii.findIgnoreCase(p.name, "router") != null) matched += 1;
     };
     std.debug.print("search {d} providers: {d:.1} us ({d} hits)\n", .{ catalog.builtin_providers.len, (now.us() - start) / 1000, matched / 1000 });
+}
+
+/// A month of made-up use across three providers, for pictures and tests.
+pub fn base_usage(f: *Fixture) !void {
+    const usage = @import("core/usage.zig");
+    const now = util.nowSec(f.app.io);
+    const today = usage.dayOf(now);
+    const a = f.app.ledger.arena.allocator();
+    for (1..30) |k| {
+        const d = today - @as(i32, @intCast(k));
+        const n: u64 = 8 + (k * 7) % 23;
+        try f.app.ledger.rows.append(f.app.gpa, .{ .day = d, .provider = try a.dupe(u8, "groq"), .model = try a.dupe(u8, if (k % 3 == 0) "llama-3.3-70b-versatile" else "openai/gpt-oss-120b"), .requests = n, .errors = k % 9 / 8, .tokens_in = n * 1400, .tokens_out = n * 300 });
+        if (k % 2 == 0) try f.app.ledger.rows.append(f.app.gpa, .{ .day = d, .provider = try a.dupe(u8, "cli-claude"), .model = try a.dupe(u8, "sonnet"), .requests = 3 + k % 5, .est_in = 9000, .est_out = 2000 });
+    }
+    try f.app.ledger.setQuota(.{ .provider = "groq", .requests_limit = 1000, .requests_left = 742, .requests_reset = now + 3 * 3600 + 600, .tokens_limit = 200000, .tokens_left = 61000, .tokens_reset = now + 3030 });
 }

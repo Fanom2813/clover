@@ -138,10 +138,44 @@ pub fn turn(s: *cli.Session) !void {
                 try s.say(cli.str(m, "params.update.content.text"));
             } else if (std.mem.eql(u8, kind, "agent_thought_chunk")) {
                 try s.think(cli.str(m, "params.update.content.text"));
-            } else if (std.mem.eql(u8, kind, "tool_call")) {
-                try s.paragraph();
-                s.did(cli.str(m, "params.update.title"));
+            } else if (std.mem.eql(u8, kind, "tool_call") or std.mem.eql(u8, kind, "tool_call_update")) {
+                const u = cli.at(m, "params.update") orelse continue;
+                const tool_call = cli.str(u, "toolCallId");
+                const title = cli.str(u, "title");
+                const status = cli.str(u, "status");
+                if (std.mem.eql(u8, kind, "tool_call")) {
+                    try s.paragraph();
+                    try s.begin(tool_call, verbOf(cli.str(u, "kind")), title);
+                }
+                if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "failed"))
+                    try s.end(tool_call, verbOf(cli.str(u, "kind")), title, try toolText(s, u), std.mem.eql(u8, status, "failed"));
             }
         }
     }
+}
+
+/// The work log's word for an ACP tool kind.
+fn verbOf(kind: []const u8) []const u8 {
+    const words = [_][2][]const u8{
+        .{ "execute", "Ran" },     .{ "edit", "Edited" },   .{ "read", "Read" },
+        .{ "search", "Searched" }, .{ "fetch", "Fetched" }, .{ "delete", "Deleted" },
+        .{ "move", "Moved" },      .{ "think", "Thought" },
+    };
+    for (words) |w| if (std.mem.eql(u8, kind, w[0])) return w[1];
+    return "Used";
+}
+
+/// What a tool call gave back: its text parts, a diff as its file's path.
+fn toolText(s: *cli.Session, u: cli.Value) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (cli.at(u, "content")) |list| if (list == .array) for (list.array.items) |part| {
+        const text = if (std.mem.eql(u8, cli.str(part, "type"), "diff")) cli.str(part, "path") else cli.str(part, "content.text");
+        if (text.len == 0) continue;
+        if (out.items.len > 0) try out.append(s.arena, '\n');
+        try out.appendSlice(s.arena, text);
+    };
+    if (out.items.len == 0) if (cli.at(u, "rawOutput")) |raw| if (raw != .null) {
+        return if (raw == .string) raw.string else std.json.Stringify.valueAlloc(s.arena, raw, .{ .whitespace = .indent_2 });
+    };
+    return out.items;
 }

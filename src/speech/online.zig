@@ -7,11 +7,6 @@ const secrets = @import("../core/secrets.zig");
 const util = @import("../core/util.zig");
 const worker = @import("worker.zig");
 
-pub const presets = [_]struct { name: []const u8, url: []const u8, model: []const u8 }{
-    .{ .name = "Groq", .url = "https://api.groq.com/openai/v1", .model = "whisper-large-v3-turbo" },
-    .{ .name = "OpenAI", .url = "https://api.openai.com/v1", .model = "whisper-1" },
-};
-
 /// Where the key for `url` is kept. Named by host, so a key saved for one
 /// service is never sent to another when the address is changed.
 pub fn account(buf: []u8, url: []const u8) ?[]const u8 {

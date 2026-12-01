@@ -21,6 +21,7 @@ pub const Forms = struct {
     mcp_env: ui.TextBuffer = .{},
     mcp_token: ui.TextBuffer = .{},
     mcp_kind: usize = 0,
+    mcp_open: bool = false,
     // Agents.
     agent_editing: [64]u8 = undefined,
     agent_editing_len: usize = 0,
@@ -34,6 +35,9 @@ pub const Forms = struct {
     agent_skills: std.ArrayList(u8) = .empty,
     // Skills.
     skill_name: ui.TextBuffer = .{},
+    skill_open: bool = false,
+    // Providers: adding an endpoint of one's own.
+    custom_open: bool = false,
 
     pub fn select(f: *Forms, id: []const u8) void {
         f.selected_len = @min(id.len, f.selected.len);

@@ -51,3 +51,39 @@ test "clip keeps UTF-8 whole" {
     try std.testing.expectEqualStrings("a€", clip("a€", 4));
     try std.testing.expect(isSafeName("a_b-1") and !isSafeName("../x") and !isSafeName(""));
 }
+
+/// The POSIX `struct tm` (macOS and glibc lay it out alike), for its offset.
+const Tm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
+};
+extern "c" fn localtime_r(t: *const c_long, out: *Tm) ?*Tm;
+
+/// The local time zone's offset from UTC at `when` (seconds), or 0 where
+/// it cannot be asked.
+pub fn utcOffset(when: i64) i64 {
+    if (@import("builtin").os.tag == .windows) return 0;
+    const t: c_long = @intCast(when);
+    var tm: Tm = undefined;
+    return if (localtime_r(&t, &tm) != null) tm.gmtoff else 0;
+}
+
+/// Whole local days from `then` to `now` (0: the same day, 1: yesterday).
+pub fn daysBetween(then: i64, now: i64) i64 {
+    const off = utcOffset(now);
+    return @divFloor(now + off, 86400) - @divFloor(then + off, 86400);
+}
+
+test "days between counts calendar days, not 24-hour spans" {
+    try std.testing.expectEqual(0, daysBetween(1000, 1000));
+    try std.testing.expect(daysBetween(0, 86400 * 3) >= 2);
+}

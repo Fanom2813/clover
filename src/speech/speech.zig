@@ -22,6 +22,9 @@ pub const Source = union(enum) {
     local: *const catalog.Model,
 };
 
+/// How long the system's recogniser may take before it is given up on.
+pub const listen_timeout_s = 60;
+
 pub const Speech = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -40,6 +43,8 @@ pub const Speech = struct {
     download_error: ?download.Error = null,
 
     recorder: ?record.Recorder = null,
+    /// When the recording began (ms), for the view's look at its time limit.
+    recording_since_ms: i64 = 0,
     transcribe_thread: ?std.Thread = null,
     transcribe_done: std.atomic.Value(bool) = .init(false),
     /// What the last transcription gave, in `result_arena`.
@@ -202,7 +207,9 @@ pub const Speech = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrintSentinel(&buf, "{s}/speech/recording.wav", .{s.root.path}, 0) catch return error.NoMicrophone;
         s.recorder = try record.Recorder.start(path);
+        s.recording_since_ms = util.nowMs(s.io);
     }
+
 
     /// Ends the recording and has `source` turn it into text. For the
     /// system's recogniser this is the main thread's own work.
@@ -315,7 +322,7 @@ pub const Speech = struct {
             s.root.delete("speech/recording.wav");
             if (answer.failure.len > 0) return .{ .problem = answer.failure };
             return .{ .text = answer.text };
-        } else if (util.nowSec(s.io) - s.listening_since > 60) {
+        } else if (util.nowSec(s.io) - s.listening_since > listen_timeout_s) {
             system.cancel();
             s.listening = false;
             s.root.delete("speech/recording.wav");
