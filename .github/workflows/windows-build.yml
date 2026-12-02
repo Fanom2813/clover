@@ -1,0 +1,21 @@
+name: windows-build
+# Builds the release clover.exe on a Windows runner. Run it by hand:
+#   gh workflow run windows-build.yml
+# then download the artifact with: gh run download <run-id>
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig build -Doptimize=small --summary all
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clover-windows-x86_64
+          path: zig-out/bin/clover.exe
+          if-no-files-found: error
+          retention-days: 1
