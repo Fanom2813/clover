@@ -147,6 +147,8 @@ fn linkCore(m: *std.Build.Module, os: std.Target.Os.Tag) void {
             m.linkSystemLibrary("advapi32", .{});
             m.linkSystemLibrary("ws2_32", .{});
             m.linkSystemLibrary("api-ms-win-core-synch-l1-2-0", .{});
+            m.linkSystemLibrary("userenv", .{});
+            m.linkSystemLibrary("unwind", .{});
         },
         else => {},
     }
