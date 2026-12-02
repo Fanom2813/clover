@@ -74,10 +74,12 @@ pub const Recorder = struct {
 
     /// False once the time limit has ended it.
     pub fn recording(r: Recorder) bool {
+        if (!supported) return false;
         return msg(bool, r.object, "isRecording", .{});
     }
 
     pub fn stop(r: Recorder) void {
+        if (!supported) return;
         msg(void, r.object, "stop", .{});
         msg(void, r.object, "release", .{});
     }

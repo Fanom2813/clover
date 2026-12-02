@@ -145,6 +145,8 @@ fn linkCore(m: *std.Build.Module, os: std.Target.Os.Tag) void {
         .windows => {
             m.linkSystemLibrary("winhttp", .{});
             m.linkSystemLibrary("advapi32", .{});
+            m.linkSystemLibrary("ws2_32", .{});
+            m.linkSystemLibrary("synchronization", .{});
         },
         else => {},
     }

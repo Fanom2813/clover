@@ -113,6 +113,7 @@ pub fn authorize() Error!void {
 /// Starts reading the WAV at `path`. `wake` is called when `take` has an
 /// answer. True if the audio stays on this computer.
 pub fn start(path: [*:0]const u8, wake: *const fn (*anyopaque) void, wake_ctx: *anyopaque) Error!bool {
+    if (!supported) return error.Unsupported;
     try authorize();
     cancel();
     // The user's own language.
@@ -135,6 +136,7 @@ pub const Answer = struct { text: []const u8 = "", failure: []const u8 = "" };
 
 /// The answer, once there is one; valid until the next `start`.
 pub fn take() ?Answer {
+    if (!supported) return null;
     if (!pending.done) return null;
     const out: Answer = .{ .text = pending.text[0..pending.len], .failure = pending.failure[0..pending.failure_len] };
     release();
@@ -151,6 +153,7 @@ pub fn cancel() void {
 }
 
 fn release() void {
+    if (!supported) return;
     if (pending.task) |t| msg(void, t, "release", .{});
     if (pending.recognizer) |r| msg(void, r, "release", .{});
     pending.task = null;
